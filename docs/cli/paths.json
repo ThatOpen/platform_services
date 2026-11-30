@@ -1,7 +1,7 @@
 [
   {
     "path": "docs/cli/create.md",
-    "description": "Scaffold a new app or cloud component project from a template. Covers --template (app for browser BIM apps, cloud-component for server-side components), --beta for switching to private beta engine libraries at scaffold time, and using '.' as the project name to scaffold into the current directory."
+    "description": "Scaffold a new app or cloud component project from a template. Covers --template (app for browser BIM apps, cloud-component for server-side components), the public engine libraries used by default, --beta for the private beta engine libraries, --history for the app with the commit history panel, and using '.' as the project name to scaffold into the current directory."
   },
   {
     "path": "docs/cli/local-server.md",

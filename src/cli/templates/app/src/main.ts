@@ -54,21 +54,19 @@ async function main() {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const viewerEl = document.createElement("top-file-viewer") as any;
   viewerEl.keepScene = true;
+  // The 3D world and the models' engine (FragmentsManager and its worker) are the platform viewer's, made with the
+  // libraries the platform gives its built-ins: the ones that open the project's streamed models, whichever engine
+  // version this app installed. Take them from `viewerEl.whenSceneReady()` (below); never `components.get(...)`
+  // FragmentsManager or Worlds before it has answered, or your own copies are made in their place.
+  viewerEl.startsFragments = true;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const app = document.createElement("top-app") as any;
 
+  // (A platform viewer older than `startsFragments` has no `whenSceneReady`: this app starts the engine itself then.)
+  const viewerStartsTheEngine = typeof viewerEl.whenSceneReady === "function";
   app.setup = (waitUntil: (p: Promise<void>, label?: string) => void) => {
-    waitUntil(
-      (async () => {
-        const fragments = components.get(OBC.FragmentsManager);
-        const workerUrl = await FRAGS.FragmentsModels.getWorker();
-        fragments.init(await FRAGS.toClassicWorker(workerUrl), {
-          classicWorker: true,
-        });
-      })(),
-      "Fragments Core",
-    );
+    if (!viewerStartsTheEngine) waitUntil(startFragmentsHere(components), "Fragments Core");
     return { components, client };
   };
 
@@ -87,8 +85,13 @@ async function main() {
   const container = document.getElementById("that-open-app") ?? document.body;
   container.appendChild(app);
 
-  // Wait for the viewer's world to exist before building world-dependent panels.
-  await firstWorld(components.get(OBC.Worlds));
+  // Wait for the viewer's world to exist before building world-dependent panels. `scene.world` and
+  // `scene.fragments` are the platform viewer's: use them for your own 3D work (`components.get(...)` returns the
+  // same ones from here on).
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const scene: { world: OBC.World; fragments: OBC.FragmentsManager } = viewerStartsTheEngine
+    ? await viewerEl.whenSceneReady()
+    : { world: await firstWorld(components.get(OBC.Worlds)), fragments: components.get(OBC.FragmentsManager) };
 
   // Platform client + project data for the AppManager-shim consumers
   // (CloudRunner, data-table-panel, app-info-section).
@@ -151,6 +154,13 @@ async function main() {
   app.sidebar = true;
 
   // No auto-load: the viewer opens empty. A document clicked in the Assets panel opens in it.
+}
+
+/** The models' engine started by the app, for a platform viewer that does not start it (older than `startsFragments`). */
+async function startFragmentsHere(components: OBC.Components) {
+  const fragments = components.get(OBC.FragmentsManager);
+  const workerUrl = await FRAGS.FragmentsModels.getWorker();
+  fragments.init(await FRAGS.toClassicWorker(workerUrl), { classicWorker: true });
 }
 
 /** Resolves with the first world once it exists (top-viewer creates it async). */

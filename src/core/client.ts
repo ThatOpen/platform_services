@@ -43,6 +43,8 @@ import { ThatOpenContext } from '../types/context';
 import { NpmCredentials } from '../types/npm';
 import { RequestError } from './request-error';
 import { AppCache } from './app-cache';
+// TEMPORARY (until the public engine libraries stream): see streaming-runtime.ts.
+import { withStreamingRuntime } from './streaming-runtime';
 
 declare global {
   interface Window {
@@ -1280,11 +1282,14 @@ export class EngineServicesClient {
     globals?: Record<string, unknown>,
   ): Promise<void> {
     const source = await this.getBuiltInComponent(component.uuid);
-    const resolvedGlobals =
+    // (Libraries that cannot stream are replaced by the streaming runtime's: see streaming-runtime.ts.)
+    const resolvedGlobals = await withStreamingRuntime(
       globals ??
-      this.builtInGlobals ??
-      (typeof window !== 'undefined' ? window.ThatOpenCompany : {}) ??
-      {};
+        this.builtInGlobals ??
+        (typeof window !== 'undefined' ? window.ThatOpenCompany : {}) ??
+        {},
+      (id) => this.getBuiltInComponent(id),
+    );
 
     const keys = Object.keys(resolvedGlobals);
     const values = keys.map((k) => resolvedGlobals[k]);
@@ -1324,7 +1329,12 @@ export class EngineServicesClient {
    * loads built-in components, and starts the engine — all in one call.
    *
    * @param globals - Map of global names to module namespaces
-   *   (must include at least `OBC` and `BUI`).
+   *   (must include at least `OBC` and `BUI`). Until the public engine
+   *   libraries stream, an `OBC`/`OBF`/`FRAGS`/`THREE` that cannot open the
+   *   platform's streamed models is replaced, for the built-ins and for the
+   *   returned `components`, by the platform's streaming runtime; take the 3D
+   *   world and `FragmentsManager` from the platform's viewer then, never make
+   *   them with your own copy (the app template shows how).
    * @param builtIns - Built-in component stubs to load (e.g. `AppManager`, `ViewportManager`).
    * @returns An object containing the initialised `components` instance.
    *
@@ -1350,9 +1360,16 @@ export class EngineServicesClient {
       throw new Error('globals.OBC must include Components');
     if (!BUI?.Manager) throw new Error('globals.BUI must include Manager');
 
-    const components = new OBC.Components();
+    // The components are made with the engine the built-ins get: the app's, or, when the app's cannot stream, the
+    // streaming runtime's (see streaming-runtime.ts), so the 3D world and the models' engine the built-ins make are
+    // all of one engine and one three.
+    const engine = await withStreamingRuntime(globals, (id) =>
+      this.getBuiltInComponent(id),
+    );
+    const Components = (engine.OBC as typeof OBC).Components!;
+    const components = new Components();
     BUI.Manager.init();
-    this.setBuiltInGlobals(globals);
+    this.setBuiltInGlobals(engine);
     await this.initBuiltInComponents(components, ...builtIns);
     components.init();
     // (An app with a shell that says when it is ready — `@thatopen/builtin`'s top-app sets this flag as it loads — is
