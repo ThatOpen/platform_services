@@ -14,14 +14,14 @@ import {
 import { setAppContext } from "./app";
 
 // The standard app, plus the revit-flow commit history: a History layout with the
-// timeline beside the viewer. Scaffolded by `thatopen create <name> --beta --history`.
+// timeline beside the viewer. Scaffolded by `thatopen create <name> --history`.
 //
 // THE BOOT ORDER IS THE WHOLE TRICK, and it is why this ships as a file rather than
 // as instructions. GitHistoryManager reads the commit .frag files and colours the
 // elements of a commit, so it reaches for FragmentsManager and for the 3D world the
-// moment it starts. FragmentsManager is initialised inside top-app's own `setup`
-// below, and the world does not exist until <top-app> is in the DOM and top-viewer
-// has built it. Call `init(client)` where it reads naturally, right after
+// moment it starts. FragmentsManager is started by the platform's viewer
+// (`startsFragments`), and the world does not exist until <top-app> is in the DOM and
+// top-viewer has built it: `viewerEl.whenSceneReady()` answers when both are there. Call `init(client)` where it reads naturally, right after
 // `client.setup`, and you get "FragmentsManager not initialized" plus a pair of
 // undefined `onHighlight` / `onClear` errors, none of which say "too early".
 async function main() {
@@ -55,23 +55,19 @@ async function main() {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const viewerEl = document.createElement("top-file-viewer") as any;
   viewerEl.keepScene = true;
+  // 2 ── the 3D world and the models' engine (FragmentsManager and its worker) are the platform viewer's, made with
+  // the libraries the platform gives its built-ins: the ones that open the project's streamed models, whichever engine
+  // version this app installed. Never `components.get(...)` FragmentsManager or Worlds before `whenSceneReady()` has
+  // answered (step 3), or your own copies are made in their place.
+  viewerEl.startsFragments = true;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const app = document.createElement("top-app") as any;
 
-  // 2 ── this callback is what initialises FragmentsManager. Nothing that needs
-  // fragments may run before it has resolved.
+  // (A platform viewer older than `startsFragments` has no `whenSceneReady`: this app starts the engine itself then.)
+  const viewerStartsTheEngine = typeof viewerEl.whenSceneReady === "function";
   app.setup = (waitUntil: (p: Promise<void>, label?: string) => void) => {
-    waitUntil(
-      (async () => {
-        const fragments = components.get(OBC.FragmentsManager);
-        const workerUrl = await FRAGS.FragmentsModels.getWorker();
-        fragments.init(await FRAGS.toClassicWorker(workerUrl), {
-          classicWorker: true,
-        });
-      })(),
-      "Fragments Core",
-    );
+    if (!viewerStartsTheEngine) waitUntil(startFragmentsHere(components), "Fragments Core");
     return { components, client };
   };
 
@@ -89,8 +85,9 @@ async function main() {
   const container = document.getElementById("that-open-app") ?? document.body;
   container.appendChild(app);
 
-  // 3 ── the world is created asynchronously by top-viewer. Wait for it.
-  await firstWorld(components.get(OBC.Worlds));
+  // 3 ── the engine and the world are made asynchronously by the viewer. Wait for both.
+  if (viewerStartsTheEngine) await viewerEl.whenSceneReady();
+  else await firstWorld(components.get(OBC.Worlds));
 
   // Platform client + project data for the AppManager-shim consumers.
   const projectId: string | undefined = client?.context?.projectId;
@@ -148,6 +145,13 @@ async function main() {
 
   // The history panel lights up once a revit-flow model is loaded. Load it from the
   // Assets panel, or auto-load it here if this app only ever shows one model.
+}
+
+/** The models' engine started by the app, for a platform viewer that does not start it (older than `startsFragments`). */
+async function startFragmentsHere(components: OBC.Components) {
+  const fragments = components.get(OBC.FragmentsManager);
+  const workerUrl = await FRAGS.FragmentsModels.getWorker();
+  fragments.init(await FRAGS.toClassicWorker(workerUrl), { classicWorker: true });
 }
 
 /** Resolves with the first world once it exists (top-viewer creates it async). */

@@ -73,6 +73,17 @@ Examples of comment-worthy behavior:
 - Beta mode is tracked in `.thatopen` (`beta: true`). The beta ↔ stable package mapping lives in `src/cli/lib/beta.ts` — update it there only.
 - Placeholder `{{PROJECT_NAME}}` and `{{VERSION}}` in `package.json` are replaced at scaffold time.
 
+## Streaming runtime (temporary, until the public engine libraries stream)
+
+`src/core/streaming-runtime.ts` is the one place of it: when the globals an app hands `setup()` /
+`initBuiltInComponent()` cannot stream (`FRAGS.FragmentsModels.prototype.loadStreamedBundle` missing), the built-ins
+(and the `components` `setup()` returns) get `OBC`/`OBF`/`FRAGS`/`THREE` from a hidden built-in bundle, the streaming
+runtime (`GET built-in/<STREAMING_RUNTIME_UUID>/bundle`, built in platform_builtin-components by
+`scripts/build-streaming-runtime.mjs`). Apps whose libraries stream are untouched. The app template therefore takes the
+world and `FragmentsManager` from the viewer (`startsFragments`, `whenSceneReady()`), never makes them. To remove it:
+delete the module and its test and the two `withStreamingRuntime` calls in `client.ts` (or set
+`STREAMING_RUNTIME_ENABLED = false`).
+
 ## Config resolution
 
 Local `.thatopen` (project root) takes priority over global `~/.thatopen/config.json`. The `resolveConfig()` helper in `src/cli/lib/config.ts` handles this — use it, don't re-implement.

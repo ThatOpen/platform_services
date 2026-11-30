@@ -177,8 +177,12 @@ The panel self-wires to its manager — you do not pass props or wire events by 
 
 ## Loading a BIM model
 
+`FragmentsManager` and the 3D world are the platform viewer's (see `src/main.ts`): take
+them once `viewerEl.whenSceneReady()` has answered. Asked earlier, `components.get(...)`
+would make the app's own copies, which cannot open the platform's streamed models.
+
 ```ts
-const fragments = components.get(OBC.FragmentsManager);
+const { fragments } = await viewerEl.whenSceneReady();
 
 // From URL
 const buffer = await (await fetch("https://example.com/model.frag")).arrayBuffer();

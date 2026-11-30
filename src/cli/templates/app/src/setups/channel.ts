@@ -49,8 +49,12 @@ export function setupChannel(
   external.on("ping", (payload) => ({ pong: true as const, echo: payload?.echo }));
 
   external.on("get-loaded-models", () => {
-    const fragments = components.get(OBC.FragmentsManager);
-    return { models: [...fragments.list.keys()] };
+    // Read, never made here: FragmentsManager is the platform viewer's (see main.ts), and `components.get` asked
+    // before the viewer has made it would make the app's own copy in its place.
+    const fragments = components.list.get(OBC.FragmentsManager.uuid) as
+      | OBC.FragmentsManager
+      | undefined;
+    return { models: fragments ? [...fragments.list.keys()] : [] };
   });
 
   // Collaboration: other users' tabs of this same app, across accounts.

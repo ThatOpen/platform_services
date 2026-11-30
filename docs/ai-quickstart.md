@@ -151,9 +151,10 @@ thatopen create my-component -t cloud-component --beta
 cd my-component
 ```
 
-`--beta` is required for now (the templates use engine APIs that currently live only in the
-beta libraries; public support lands with the October release). `create` configures private
-beta access from your platform token and runs `npm install` for you. The **app** scaffold is
+`--beta` is optional: without it the project uses the public engine libraries, and the app
+still opens the platform's streamed models (its built-ins are given the platform's own engine;
+see `docs/cli/create.md` and the boot order below). With it, `create` configures private beta
+access from your platform token. Either way it runs `npm install` for you. The **app** scaffold is
 a complete working viewer; the **cloud-component** scaffold is a `main()` entry point plus a
 `declarations.json` (the parameters the component accepts) — read its `README.md`, which
 explains the exactly-four globals the cloud engine injects (do NOT import them) and how to
@@ -218,16 +219,19 @@ Uncaught (in promise) TypeError: Cannot read properties of undefined (reading 'o
 None of which says "you called this too early". The app renders, the panel mounts, and it sits
 there inert.
 
-**Why.** `FragmentsManager` is initialised inside `top-app`'s own `setup` callback, and the 3D
-world does not exist until `<top-app>` has been added to the DOM and `top-viewer` has built it.
-Both of those happen well after `client.setup` returns. Any manager that reads model files or
+**Why.** `FragmentsManager` is started by the platform's viewer (`<top-file-viewer>` with
+`startsFragments`), and the 3D world does not exist until `<top-app>` has been added to the DOM
+and the viewer has built it. Both of those happen well after `client.setup` returns. They are the
+platform's, made with the engine the built-ins are given (on the public libraries, the platform's
+own, which opens streamed models): never `components.get(FragmentsManager)` or
+`components.get(Worlds)` before they exist, or the app makes its own copies in their place. Any manager that reads model files or
 colours elements reaches for them the moment it starts.
 
 **The order, and it is not negotiable:**
 
 1. `client.setup(...)` with every built-in you need, then `components.get(UIManager).init()`
-2. `app.setup = ...`, which is where `FragmentsManager.init` goes, and append `<top-app>`
-3. `await firstWorld(...)`, so the world exists
+2. a `<top-file-viewer>` with `startsFragments`, `app.setup = ...`, and append `<top-app>`
+3. `await viewerEl.whenSceneReady()`, so the models' engine and the world exist
 4. **only now**, `init(client)` on the model-facing managers
 
 Copy this skeleton. It is the boot of an app that works.
@@ -248,54 +252,33 @@ async function main() {
   );
   components.get(UIManager).init();
 
-  const viewerEl = document.createElement("top-viewer");
+  // 2 ── the platform's viewer starts FragmentsManager and builds the world. Nothing that
+  //      needs fragments may run before it has.
+  const viewerEl = document.createElement("top-file-viewer") as any;
+  viewerEl.keepScene = true;
+  viewerEl.startsFragments = true;
   const app = document.createElement("top-app") as any;
-
-  // 2 ── this callback is what initialises FragmentsManager. Nothing that needs
-  //      fragments may run before it has resolved.
-  app.setup = (waitUntil: (p: Promise<void>, label?: string) => void) => {
-    waitUntil(
-      (async () => {
-        const fragments = components.get(OBC.FragmentsManager);
-        const workerUrl = await FRAGS.FragmentsModels.getWorker();
-        fragments.init(await FRAGS.toClassicWorker(workerUrl), { classicWorker: true });
-      })(),
-      "Fragments Core",
-    );
-    return { components, client };
-  };
+  app.setup = () => ({ components, client });
 
   app.elements = { viewer: () => BUI.html`${viewerEl}` };
   app.layouts = { Main: { template: `"viewer" 1fr / 1fr` } };
   app.layout = "Main";
   (document.getElementById("that-open-app") ?? document.body).appendChild(app);
 
-  // 3 ── the world is created asynchronously by top-viewer. Wait for it.
-  await firstWorld(components.get(OBC.Worlds));
+  // 3 ── the engine and the world are made asynchronously by the viewer. Wait for both.
+  const { world, fragments } = await viewerEl.whenSceneReady();
 
   // 4 ── ONLY NOW. Everything above had to have happened first.
   await components.get(GitHistoryManager).init(client);
 
-  // ...and from here, the real layouts, panels and elements.
-}
-
-/** Resolves with the first world once it exists (top-viewer creates it async). */
-function firstWorld(worlds: any): Promise<any> {
-  const existing = [...worlds.list.values()][0];
-  if (existing) return Promise.resolve(existing);
-  return new Promise((resolve) => {
-    const handler = ({ value }: any) => {
-      worlds.list.onItemSet.remove(handler);
-      resolve(value);
-    };
-    worlds.list.onItemSet.add(handler);
-  });
+  // ...and from here, the real layouts, panels and elements (`world` and `fragments` are the
+  // viewer's: use them for your own 3D work).
 }
 ```
 
 **Two more traps in the same family:**
 
-- **One stable `top-viewer` node, held in a variable and returned by reference** from every
+- **One stable `top-file-viewer` node, held in a variable and returned by reference** from every
   `elements.viewer()` call. Creating a fresh element on each render disposes the world and
   builds another one, and everything wired to the old one goes quiet.
 - **Registering a built-in is not the same as initialising it.** `client.setup` makes
