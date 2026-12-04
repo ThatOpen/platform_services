@@ -81,3 +81,86 @@ describe('document.json is written only when what it says changes', () => {
     expect(JSON.parse(versions[1].text).name).toBe('Renamed');
   });
 });
+
+/** A storage in memory for several `document.json` in one folder: files by id (ids grow), versions, archived. */
+function storage() {
+  let next = 0x100;
+  const files = new Map<string, { name: string; folderId: string; archived: boolean; texts: string[] }>();
+  let gate: Promise<void> = Promise.resolve();
+  const client = {
+    hold(until: Promise<void>) {
+      gate = until;
+    },
+    async listFiles({ folderId }: { folderId?: string } = {}) {
+      return [...files.entries()]
+        .filter(([, f]) => !folderId || f.folderId === folderId)
+        .map(([_id, f]) => ({ _id, name: f.name, folderId: f.folderId, archived: f.archived, versions: f.texts.map((_, i) => ({ tag: `v${i + 1}`, createdAt: new Date(i).toISOString() })) }));
+    },
+    async listDocumentDescriptors() {
+      throw Object.assign(new Error('no route'), { status: 404 });
+    },
+    async downloadFile(id: string) {
+      const f = files.get(id)!;
+      const text = f.texts[f.texts.length - 1];
+      return { ok: true, status: 200, text: async () => text };
+    },
+    async createFile({ file, name, parentFolderId }: { file: Blob; name: string; parentFolderId: string }) {
+      // Both writers create before either lists again: the race of two first writes.
+      const id = `id${(next++).toString(16)}`;
+      files.set(id, { name, folderId: parentFolderId, archived: false, texts: [await file.text()] });
+      await gate;
+      return { item: { _id: id } };
+    },
+    async nextVersionTag(id: string) {
+      return `v${files.get(id)!.texts.length + 1}`;
+    },
+    async updateFile(id: string, { file }: { file: Blob }) {
+      files.get(id)!.texts.push(await file.text());
+    },
+    async archiveFile(id: string) {
+      files.get(id)!.archived = true;
+    },
+  };
+  return { client, files, live: () => [...files.values()].filter((f) => f.name === 'document.json' && !f.archived) };
+}
+
+describe('a folder has one document.json, and readers agree when it has two', () => {
+  const ifc = { fileId: 'ifc', format: 'ifc' };
+  const stream = { fileId: 'ifc', format: 'tostrm', hiddenId: 'h1', versionTag: 'v1' };
+
+  it('two first writes at once leave one, saying what both said', async () => {
+    const { client, live } = storage();
+    let open!: () => void;
+    client.hold(new Promise<void>((resolve) => (open = resolve)));
+    const a = new ProjectDocuments(client as never, `p${Math.random()}`);
+    const b = new ProjectDocuments(client as never, `p${Math.random()}`);
+    const writing = Promise.all([
+      a.setDescriptor('f', { name: 'House', native: ifc, views: [] }),
+      b.setDescriptor('f', { name: 'House', native: ifc, views: [stream] }),
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    open();
+    await writing;
+    expect(live().length).toBe(1);
+    const said = JSON.parse(live()[0].texts.at(-1)!);
+    expect(said.views.map((v: { format: string }) => v.format)).toEqual(['tostrm']);
+  });
+
+  it('every reader takes the same one, the first one, with what only the other says', async () => {
+    const { client, files } = storage();
+    // As on DEV: the first one with every later write, the other with what the second first write said.
+    files.set('id100', { name: 'document.json', folderId: 'f', archived: false, texts: [JSON.stringify({ ...base, views: [base.views[0]] })] });
+    files.set('id101', { name: 'document.json', folderId: 'f', archived: false, texts: [JSON.stringify({ ...base, name: 'Other', views: [{ fileId: 'pdf', format: 'pdf' }, { fileId: 'x', format: 'tostrm', hiddenId: 'old' }] })] });
+    const documents = new ProjectDocuments(client as never, `p${Math.random()}`);
+    const one = await documents.descriptor('f');
+    const listed = await documents.list();
+    expect(listed.length).toBe(1);
+    expect(listed[0].descriptor).toEqual(one);
+    expect(one!.name).toBe('House');
+    expect(one!.views.map((v) => `${v.format}:${v.hiddenId ?? v.fileId}`)).toEqual(['tostrm:h1', 'pdf:pdf']);
+    // Written to the first one only.
+    await documents.addView('f', { fileId: 'ifc', format: 'record', hiddenId: 'r9' } as never);
+    expect(files.get('id100')!.texts.length).toBe(2);
+    expect(files.get('id101')!.texts.length).toBe(1);
+  });
+});

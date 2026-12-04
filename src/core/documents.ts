@@ -205,6 +205,60 @@ export function descriptorSays(descriptor: unknown): string | null {
   return JSON.stringify(sorted({ ...read, views: [] })) + views.join('\n');
 }
 
+/**
+ * 🔴 ONE DESCRIPTOR PER FOLDER, THE SAME ONE FOR EVERY READER (04-12, DEV: 8 folders of a project with TWO `document.json`,
+ * made in the same millisecond by two first writes at once; each reader took whichever its listing gave first, and one
+ * app showed the document without its views). The live `document.json` files of a folder, the FIRST one is the
+ * document's: the smallest id (ids grow with time: the oldest, the one the listings give first and every later write
+ * went to). Every reader and writer, in every app, picks it the same way; the others only add what it lacks
+ * ({@link mergeDescriptors}).
+ */
+export function descriptorFilesInOrder<T>(items: readonly T[]): T[] {
+  const id = (item: T) => idOf(item as never);
+  return items
+    .filter((item) => {
+      const it = item as { name?: unknown; archived?: unknown };
+      return String(it.name ?? '') === DOCUMENT_FILE && !it.archived;
+    })
+    .sort((a, b) => (id(a) < id(b) ? -1 : id(a) > id(b) ? 1 : 0));
+}
+
+/**
+ * The document a folder with more than one descriptor says: the first one ({@link descriptorFilesInOrder}) as it is,
+ * plus what only the others say: a view of a format it has none of, a field it does not have. Never a field or a view
+ * of the first one replaced. With no others, the first one itself.
+ */
+export function mergeDescriptors(first: DocumentDescriptor, ...others: DocumentDescriptor[]): DocumentDescriptor {
+  if (!others.length) return first;
+  const merged: DocumentDescriptor = { ...first, views: [...first.views] };
+  const fields = merged as unknown as Record<string, unknown>;
+  for (const other of others) {
+    for (const [key, value] of Object.entries(other)) {
+      if (key !== 'views' && fields[key] === undefined && value !== undefined) fields[key] = value;
+    }
+    for (const view of other.views ?? []) {
+      if (!merged.views.some((v) => v.format === view.format)) merged.views.push(view);
+    }
+  }
+  return merged;
+}
+
+/**
+ * One entry per folder from descriptors read one per `document.json`: a folder with several gives what they say
+ * together ({@link mergeDescriptors}, the smallest file id first), where its first one was listed.
+ */
+function oneByFolder(found: readonly (DocumentInfo & { fileId: string })[]): DocumentInfo[] {
+  const byFolder = new Map<string, (DocumentInfo & { fileId: string })[]>();
+  for (const one of found) byFolder.set(one.folderId, [...(byFolder.get(one.folderId) ?? []), one]);
+  return [...byFolder.entries()].map(([folderId, all]) => {
+    if (all.length === 1) return { folderId, descriptor: all[0].descriptor };
+    const [first, ...others] = descriptorFilesInOrder(
+      all.map((one) => ({ _id: one.fileId, name: DOCUMENT_FILE, descriptor: one.descriptor })),
+    ).map((one) => one.descriptor);
+    return { folderId, descriptor: mergeDescriptors(first, ...others) };
+  });
+}
+
 /** What a kept read says (`descriptorSays`), taken when it was read: before any caller could change the object it gives. */
 const saysOf = (value: Promise<DocumentDescriptor | null>): Promise<string | null> => {
   const said = value.then((descriptor) => (descriptor ? descriptorSays(descriptor) : null));
@@ -258,19 +312,18 @@ export class ProjectDocuments {
     // per folder, and the panels of one Coordinator load asked several
     // times: past the platform's 100 a minute with ~30 documents (429s, 13-10).
     const files = await this.client.listFiles({ projectId: this.projectId });
-    const descriptors = files.filter(
-      (item) => String((item as { name?: unknown }).name ?? '') === DOCUMENT_FILE,
-    );
+    const descriptors = files.filter((item) => descriptorFilesInOrder([item]).length > 0);
     const found = await Promise.all(
       descriptors.map(async (item) => {
         const where = item as { folderId?: unknown; parentFolderId?: unknown };
         const folderId = String(where.folderId ?? where.parentFolderId ?? '');
         if (!folderId) return null;
-        const descriptor = await this.#readDescriptor(idOf(item as never), stampOf(item));
-        return descriptor ? { folderId, descriptor } : null;
+        const fileId = idOf(item as never);
+        const descriptor = await this.#readDescriptor(fileId, stampOf(item));
+        return descriptor ? { folderId, fileId, descriptor } : null;
       }),
     );
-    return found.filter((d): d is DocumentInfo => d !== null);
+    return oneByFolder(found.filter((d) => d !== null));
   }
 
   /**
@@ -382,7 +435,12 @@ export class ProjectDocuments {
   async descriptor(folderId: string): Promise<DocumentDescriptor | null> {
     const file = await this.#descriptorFile(folderId);
     if (!file) return null;
-    return this.#readDescriptor(file.id, file.stamp);
+    const first = this.#readDescriptor(file.id, file.stamp);
+    if (!file.others.length) return first;
+    // (A folder with more than one: what they say together, the first one's first; see `descriptorFilesInOrder`.)
+    const all = await Promise.all([first, ...file.others.map((other) => this.#readDescriptor(other.id, other.stamp))]);
+    const [one, ...rest] = all.filter((d): d is DocumentDescriptor => d !== null);
+    return one ? mergeDescriptors(one, ...rest) : null;
   }
 
   /**
@@ -405,7 +463,7 @@ export class ProjectDocuments {
       }
       throw error;
     }
-    const found: DocumentInfo[] = [];
+    const found: (DocumentInfo & { fileId: string })[] = [];
     for (const one of answer?.documents ?? []) {
       const descriptor = normalize(one.descriptor);
       if (!descriptor || !one.folderId) continue;
@@ -414,9 +472,9 @@ export class ProjectDocuments {
         const value = Promise.resolve(descriptor);
         descriptorReads.set(one.fileId, { stamp: one.versionTag, value, said: Promise.resolve(descriptorSays(descriptor)) });
       }
-      found.push({ folderId: String(one.folderId), descriptor });
+      found.push({ folderId: String(one.folderId), fileId: String(one.fileId ?? ''), descriptor });
     }
-    return found;
+    return oneByFolder(found);
   }
 
   /**
@@ -543,12 +601,7 @@ export class ProjectDocuments {
       // (A read that fails is not «the same»: then it is written, as before.)
       const saidNow = await this.#saidNow(existing).catch(() => undefined);
       if (says !== null && saidNow === says) return;
-      descriptorReads.delete(existing.id);
-      const versionTag = await this.client.nextVersionTag(existing.id);
-      await this.client.updateFile(existing.id, { file: blob, versionTag });
-      // (What was written is what its new version says: the next write compares against it without a download.)
-      const written = Promise.resolve(normalize(JSON.parse(JSON.stringify(value))));
-      descriptorReads.set(existing.id, { stamp: versionTag, value: written, said: Promise.resolve(says) });
+      await this.#writeVersion(existing.id, value, says);
       return;
     }
     await this.client.createFile({
@@ -558,6 +611,56 @@ export class ProjectDocuments {
       parentFolderId: folderId,
       projectId: this.projectId,
     });
+    await this.#leaveOne(folderId);
+  }
+
+  /** A new version of a `document.json` saying `value`, kept as read: the next write compares against it without a download. */
+  async #writeVersion(fileId: string, value: DocumentDescriptor, says: string | null): Promise<void> {
+    descriptorReads.delete(fileId);
+    const versionTag = await this.client.nextVersionTag(fileId);
+    await this.client.updateFile(fileId, {
+      file: new Blob([JSON.stringify(value)], { type: 'application/json' }),
+      versionTag,
+    });
+    const written = Promise.resolve(normalize(JSON.parse(JSON.stringify(value))));
+    descriptorReads.set(fileId, { stamp: versionTag, value: written, said: Promise.resolve(says) });
+  }
+
+  /**
+   * 🔴 A FIRST WRITE LEAVES ONE `document.json` (04-12, DEV: two pages making the same document at once each found none
+   * and each created one, in the same millisecond). After creating, the folder is listed again: with more than one, the
+   * first one ({@link descriptorFilesInOrder}) takes what only the others say ({@link mergeDescriptors}) and the others
+   * are archived. Whichever writer lists last sees both, so at least one of them does this, in any page or app; two
+   * doing it at once write the same and archive the same. If it fails, nothing is lost: readers read them together.
+   */
+  async #leaveOne(folderId: string): Promise<void> {
+    try {
+      const file = await this.#descriptorFile(folderId);
+      if (!file?.others.length) return;
+      const all = [file, ...file.others];
+      const read = await Promise.all(all.map((one) => this.#downloadDescriptor(one.id).catch(() => undefined)));
+      const first = read[0];
+      // (The first one unreadable: nothing is merged nor archived, rather than lose what the others say.)
+      if (!first) return;
+      const merged = mergeDescriptors(first, ...read.slice(1).filter((d): d is DocumentDescriptor => !!d));
+      const says = descriptorSays(merged);
+      if (says !== descriptorSays(first)) {
+        // (The other writer doing the same at once takes the version first: 409. Then the first one says it already.)
+        const wrote = await this.#writeVersion(file.id, merged, says).then(
+          () => true,
+          async () => descriptorSays(await this.#downloadDescriptor(file.id).catch(() => null)) === says,
+        );
+        if (!wrote) return;
+      }
+      for (let i = 1; i < all.length; i++) {
+        // (Only one that was read: an unreadable one may say something not merged.)
+        if (!read[i]) continue;
+        descriptorReads.delete(all[i].id);
+        await this.client.archiveFile(all[i].id).catch(() => undefined);
+      }
+    } catch (error) {
+      console.warn('[documents] a folder was left with more than one document.json', error);
+    }
   }
 
   /**
@@ -658,15 +761,14 @@ export class ProjectDocuments {
 
   async #descriptorFile(
     folderId: string,
-  ): Promise<{ id: string; stamp?: string } | undefined> {
+  ): Promise<{ id: string; stamp?: string; others: { id: string; stamp?: string }[] } | undefined> {
     // (Its folder's listing, not the project's: 0.23 s against 3.6 s in DEV's beta project, and the project's was not
     // shared, every reader paid it; Coordinator 4-11.)
     if (!folderId) return undefined;
     const items = await this.client.listFiles({ folderId, versions: true });
-    const found = items.find(
-      (item) => String((item as { name?: unknown }).name ?? '') === DOCUMENT_FILE,
-    );
-    return found ? { id: idOf(found as never), stamp: stampOf(found) } : undefined;
+    // (The document's one, and any other a race left: `descriptorFilesInOrder`.)
+    const [found, ...others] = descriptorFilesInOrder(items).map((item) => ({ id: idOf(item as never), stamp: stampOf(item) }));
+    return found ? { ...found, others } : undefined;
   }
 }
 
