@@ -1,5 +1,12 @@
 # thatopen-services
 
+## 0.37.7
+
+### Patch Changes
+
+- 5d61a85: `documents.setDescriptor` (and so `addView`, `setType`, history `addView`) no longer writes a new version of `document.json` when the descriptor says what its newest version already says (same content in any key or view order, `descriptorSays`); `addView` replaces a view where it was instead of moving it last.
+- 5d61a85: documents: a folder with two `document.json` (two first writes at once) reads the same everywhere — the one with the smallest id, plus the views only the other has — and a first write that finds a second one right after creating merges it into the first and archives it. New helpers: `descriptorFilesInOrder`, `mergeDescriptors`.
+
 ## 0.37.6
 
 ### Patch Changes
