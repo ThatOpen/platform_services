@@ -1,5 +1,19 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { ProjectDocuments, descriptorSays, rebaseDescriptor } from './documents';
+import { ProjectDocuments, descriptorSays, rebaseDescriptor, stampOf } from './documents';
+
+describe('stampOf: which version a listed file is at', () => {
+  const at = (n: number) => new Date(n).toISOString();
+  it('is the same whether the listing brought every version or only the newest live one', () => {
+    const every = { versions: [{ tag: 'v3', createdAt: at(3), archived: true }, { tag: 'v2', createdAt: at(2) }, { tag: 'v1', createdAt: at(1) }] };
+    const latest = { versions: [{ tag: 'v2', createdAt: at(2) }] };
+    expect(stampOf(every)).toBe('v2');
+    expect(stampOf(latest)).toBe('v2');
+  });
+  it('falls back to the newest when every version is archived, and to versionTag without versions', () => {
+    expect(stampOf({ versions: [{ tag: 'v1', createdAt: at(1), archived: true }, { tag: 'v2', createdAt: at(2), archived: true }] })).toBe('v2');
+    expect(stampOf({ versionTag: 'v7' })).toBe('v7');
+  });
+});
 
 /** A project with one document folder and its `document.json`, kept in memory: every version written is counted. */
 function project(initial: object) {

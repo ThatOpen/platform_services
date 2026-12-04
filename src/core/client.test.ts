@@ -165,6 +165,37 @@ describe('EngineServicesClient — HTTP contract', () => {
       expect(params.get('itemType')).toBe('FILE');
       expect(params.get('projectId')).toBe('proj-1');
       expect(params.get('archived')).toBe('true');
+      // (The archived listing keeps every version.)
+      expect(params.has('versions')).toBe(false);
+    });
+
+    it("listFiles({ projectId }) asks only each file's newest live version", async () => {
+      fetchMock.mockResolvedValue(okResponse([]));
+      const client = new EngineServicesClient(TOKEN, API);
+      await client.listFiles({ projectId: 'proj-1' });
+      const { params } = parseUrl(getCall(fetchMock).url);
+      expect(params.get('projectId')).toBe('proj-1');
+      expect(params.get('versions')).toBe('latest');
+    });
+
+    it('listFiles({ projectId, allVersions }) and a folder listing do not ask for it', async () => {
+      fetchMock.mockResolvedValue(okResponse([]));
+      const client = new EngineServicesClient(TOKEN, API);
+      await client.listFiles({ projectId: 'proj-1', allVersions: true });
+      expect(parseUrl(getCall(fetchMock).url).params.has('versions')).toBe(false);
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValue(okResponse([]));
+      await client.listFiles({ folderId: 'folder-1', versions: true });
+      expect(parseUrl(getCall(fetchMock).url).params.has('versions')).toBe(false);
+    });
+
+    it('listFiles({ projectId }) gives what a platform that ignores the parameter answers (every version)', async () => {
+      const files = [
+        { _id: 'f1', versions: [{ tag: 'v3', archived: true }, { tag: 'v2' }, { tag: 'v1' }] },
+      ];
+      fetchMock.mockResolvedValue(okResponse(files));
+      const client = new EngineServicesClient(TOKEN, API);
+      await expect(client.listFiles({ projectId: 'proj-legacy' })).resolves.toEqual(files);
     });
 
     it('listFolders({ projectId }) forwards projectId on /item/folder', async () => {

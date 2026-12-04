@@ -366,11 +366,13 @@ let descriptorsRouteMissing = false;
 
 /**
  * Which version a listed file is at, as its listing says: what tells a kept read from a stale one. Its newest
- * version's tag (the item's `updatedAt` does not move when a version is added, measured on DEV, 23-10).
+ * non-archived version's tag (the item's `updatedAt` does not move when a version is added, measured on DEV, 23-10):
+ * the same whether the listing brought every version or only that one (`listFiles`, 04-12).
  */
 export const stampOf = (item: unknown): string | undefined => {
-  const it = item as { versions?: { tag?: string; createdAt?: string }[]; versionTag?: unknown };
-  const newest = [...(it.versions ?? [])].sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))[0];
+  const it = item as { versions?: { tag?: string; createdAt?: string; archived?: unknown }[]; versionTag?: unknown };
+  const all = [...(it.versions ?? [])].sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')));
+  const newest = all.find((one) => !one.archived) ?? all[0];
   const stamp = newest?.tag ?? it.versionTag;
   return stamp === undefined || stamp === null ? undefined : String(stamp);
 };
@@ -878,9 +880,13 @@ export class ProjectDocuments {
     folderId?: unknown;
   }): Promise<string | undefined> {
     // DEV's getFile answers with no versions at all (Platform measured it, 17-10: every IFC uploaded
-    // there became a document with no view). The project's listing carries them: read them there.
+    // there became a document with no view). The file's own versions are its whole history; the project's listing
+    // brings only its newest (`listFiles`, 04-12), and is read for them only where those cannot be listed.
     let known = item.versions ?? [];
     let listed: Record<string, unknown>[] | undefined;
+    if (known.length === 0) {
+      known = ((await this.client.listVersions(idOf(item as never)).catch(() => [])) ?? []) as unknown as typeof known;
+    }
     if (known.length === 0) {
       listed = (await this.client.listFiles({ projectId: this.projectId }).catch(() => [])) as Record<string, unknown>[];
       const self = listed.find((one) => idOf(one as never) === idOf(item as never));

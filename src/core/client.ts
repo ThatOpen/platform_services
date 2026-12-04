@@ -737,8 +737,19 @@ export class EngineServicesClient {
      * listing has them. A folder's listing leaves them out unless asked.
      */
     versions?: boolean;
+    /**
+     * With a `projectId`: every version of every file, archived ones
+     * included. By default the project's listing brings each file with its
+     * newest non-archived version only (`versions=latest`): every version
+     * cost the platform ~4 ms each, 13 s on a project with 3,367 of them
+     * (DEV 04-12). A platform that does not know the parameter still answers
+     * them all, newest first, so a reader picks the first non-archived one
+     * either way. A file's whole history is {@link listVersions}.
+     */
+    allVersions?: boolean;
   }) {
-    const { folderId, archived, projectId, versions } = filters || {};
+    const { folderId, archived, projectId, versions, allVersions } =
+      filters || {};
     if (folderId) {
       return await this.#requestApi<Item[]>(
         'GET',
@@ -757,6 +768,7 @@ export class EngineServicesClient {
         itemType: ITEM_TYPE_FILE,
         archived,
         ...(projectId && { projectId }),
+        ...(projectId && !archived && !allVersions && { versions: 'latest' }),
       },
     });
     // (A project's live files, for the next opening: `cache.answer('files', projectId)`.)
