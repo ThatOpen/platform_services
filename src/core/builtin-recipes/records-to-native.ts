@@ -416,12 +416,28 @@ function sharedRun(to: 'frag' | 'ifc') {
       for (const i of [...kept].sort((x, y) => x - y)) operation.add(pending[i].attrs, { ...pending[i].placement, source: pending[i].sourceKey });
       if (typeof process !== 'undefined') console.error(`[focus] ${focus.size} asked, ${kept.size} of ${pending.length} change(s) written`);
     };
+    // 🔴 WHAT IT IS HOSTED IN IS NOT WHAT IT IS (04-12): a door or window says the element its wall was made as
+    // (`HostMade`), and that id was part of its print. The first build has no such id (its wall is made in the same run),
+    // every later run has one: the first Update after ANY new version of the source (only its address changed) removed and
+    // added every hosted door and window, and the modelling tool, unable to cut an existing wall for them, placed them
+    // free-standing. The print leaves `HostMade` out; a hosted thing is made again when its host is.
+    /** The source keys this run removes and makes again. */
+    const replacedNow = new Set<string>();
+    const withoutHostMade = (attrs: Record<string, string>) => {
+      if (!('HostMade' in attrs)) return attrs;
+      const { HostMade: _hostMade, ...rest } = attrs;
+      return rest;
+    };
+    /** Whether a print made before still says this change: as printed now, or as it was printed (with `HostMade`). */
+    const samePrint = (before: string, framed: Record<string, string>, placement: object) =>
+      before === printOf({ attrs: withoutHostMade(framed), placement }) || before === printOf({ attrs: framed, placement });
     /** Whether `add` would keep what it made before for this change (made, and its print the same). */
     const wouldKeep = (sourceKey: string, attrs: Record<string, string>, placement?: { position?: [number, number, number]; rotationDeg?: number; host?: string }) => {
       if (!made.has(sourceKey)) return false;
+      if (placement?.host && replacedNow.has(placement.host)) return false;
       const before = prints.get(sourceKey);
       const framed = sharedFrame ? { ...attrs, Frame: 'shared', ...(sharedAt ? { SharedAt: sharedAt } : {}) } : attrs;
-      return !before || before === printOf({ attrs: framed, placement: placement ?? {} });
+      return !before || samePrint(before, framed, placement ?? {});
     };
     // What each was written with, for what comes later to read (a wall's outline and its holes).
     const written = new Map<string, Record<string, string>>();
@@ -433,14 +449,16 @@ function sharedRun(to: 'frag' | 'ifc') {
       seen.add(sourceKey);
       written.set(sourceKey, attrs);
       const framed = sharedFrame ? { ...attrs, Frame: 'shared', ...(sharedAt ? { SharedAt: sharedAt } : {}) } : attrs;
-      const print = printOf({ attrs: framed, placement: placement ?? {} });
+      const print = printOf({ attrs: withoutHostMade(framed), placement: placement ?? {} });
       const madeId = made.get(sourceKey);
       if (madeId) {
         const before = prints.get(sourceKey);
-        if (!before || before === print) {
+        const hostReplaced = !!placement?.host && replacedNow.has(placement.host);
+        if (!hostReplaced && (!before || samePrint(before, framed, placement ?? {}))) {
           kept++;
           return false;
         }
+        replacedNow.add(sourceKey);
         operation.remove(madeId);
         operation.add({ ...framed, 'flow:print': print }, { ...placement, source: sourceKey });
         changed++;
