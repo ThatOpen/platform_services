@@ -172,7 +172,45 @@ function idOf(item: { _id?: unknown; id?: unknown }): string {
  * document by.
  */
 /** The descriptors read, by their file: kept while the file's last change is the same (see `#readDescriptor`). */
-const descriptorReads = new Map<string, { stamp: string; value: Promise<DocumentDescriptor | null> }>();
+const descriptorReads = new Map<
+  string,
+  { stamp: string; value: Promise<DocumentDescriptor | null>; said: Promise<string | null> }
+>();
+
+/**
+ * A descriptor as one string that only changes when what it says changes: keys in a stable order and views in a stable
+ * order (they are in no particular order), read as any reader reads it (`normalize`). Two descriptors that say the same
+ * give the same string, whoever wrote them and in whatever order.
+ */
+export function descriptorSays(descriptor: unknown): string | null {
+  let plain: unknown;
+  try {
+    plain = JSON.parse(JSON.stringify(descriptor ?? null));
+  } catch {
+    return null;
+  }
+  const read = normalize(plain);
+  if (!read) return null;
+  const sorted = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(sorted)
+      : value && typeof value === 'object'
+        ? Object.fromEntries(
+            Object.keys(value as object)
+              .sort()
+              .map((key) => [key, sorted((value as Record<string, unknown>)[key])]),
+          )
+        : value;
+  const views = read.views.map((view) => JSON.stringify(sorted(view))).sort();
+  return JSON.stringify(sorted({ ...read, views: [] })) + views.join('\n');
+}
+
+/** What a kept read says (`descriptorSays`), taken when it was read: before any caller could change the object it gives. */
+const saysOf = (value: Promise<DocumentDescriptor | null>): Promise<string | null> => {
+  const said = value.then((descriptor) => (descriptor ? descriptorSays(descriptor) : null));
+  said.catch(() => undefined);
+  return said;
+};
 
 /** The platform answered that it has no `GET /item/documents`: not asked again in this page. */
 let descriptorsRouteMissing = false;
@@ -373,7 +411,8 @@ export class ProjectDocuments {
       if (!descriptor || !one.folderId) continue;
       // Kept by its version, as a download would be: a later read one by one needs no request.
       if (one.fileId && one.versionTag) {
-        descriptorReads.set(one.fileId, { stamp: one.versionTag, value: Promise.resolve(descriptor) });
+        const value = Promise.resolve(descriptor);
+        descriptorReads.set(one.fileId, { stamp: one.versionTag, value, said: Promise.resolve(descriptorSays(descriptor)) });
       }
       found.push({ folderId: String(one.folderId), descriptor });
     }
@@ -390,12 +429,21 @@ export class ProjectDocuments {
     if (kept && kept.stamp === stamp) return kept.value;
     const value = this.#downloadDescriptor(fileId);
     if (stamp) {
-      descriptorReads.set(fileId, { stamp, value });
+      descriptorReads.set(fileId, { stamp, value, said: saysOf(value) });
       value.catch(() => {
         if (descriptorReads.get(fileId)?.value === value) descriptorReads.delete(fileId);
       });
     }
     return value;
+  }
+
+  /** What the newest version of a `document.json` says ({@link descriptorSays}), from the kept read when it is that version's. */
+  async #saidNow(file: { id: string; stamp?: string }): Promise<string | null> {
+    const read = this.#readDescriptor(file.id, file.stamp);
+    const kept = file.stamp ? descriptorReads.get(file.id) : undefined;
+    if (kept && kept.stamp === file.stamp) return await kept.said;
+    const descriptor = await read;
+    return descriptor ? descriptorSays(descriptor) : null;
   }
 
   async #downloadDescriptor(fileId: string): Promise<DocumentDescriptor | null> {
@@ -446,11 +494,16 @@ export class ProjectDocuments {
         'This folder has no document descriptor yet: call setDescriptor first.',
       );
     }
-    descriptor.views = [
-      ...descriptor.views.filter((v) => v.format !== view.format),
-      view,
-    ];
-    await this.setDescriptor(folderId, descriptor);
+    // (Replaced where it was, and the descriptor read left as it was read: the same view added again says the same, and
+    // `setDescriptor` writes nothing.)
+    const at = descriptor.views.findIndex((v) => v.format === view.format);
+    const views =
+      at < 0
+        ? [...descriptor.views, view]
+        : descriptor.views
+            .map((v, i) => (i === at ? view : v))
+            .filter((v, i) => i === at || v.format !== view.format);
+    await this.setDescriptor(folderId, { ...descriptor, views });
   }
 
   /** Says what a document is: writes its {@link DocumentType}. */
@@ -465,7 +518,12 @@ export class ProjectDocuments {
     await this.setDescriptor(folderId, { ...descriptor, type });
   }
 
-  /** Writes the descriptor, creating or replacing `document.json`. */
+  /**
+   * Writes the descriptor, creating or replacing `document.json`. A descriptor that says what the newest version
+   * already says ({@link descriptorSays}: same content, whatever the order of its keys and views) is not written:
+   * every version of `document.json` is listed with the project's files, and identical ones only make every list
+   * slower (DEV 04-12: 3,155 of a project's 3,367 versions were the same descriptors written again on every open).
+   */
   async setDescriptor(
     folderId: string,
     descriptor: Omit<DocumentDescriptor, 'schema'> &
@@ -481,11 +539,16 @@ export class ProjectDocuments {
     });
     const existing = await this.#descriptorFile(folderId);
     if (existing) {
+      const says = descriptorSays(value);
+      // (A read that fails is not «the same»: then it is written, as before.)
+      const saidNow = await this.#saidNow(existing).catch(() => undefined);
+      if (says !== null && saidNow === says) return;
       descriptorReads.delete(existing.id);
-      await this.client.updateFile(existing.id, {
-        file: blob,
-        versionTag: await this.client.nextVersionTag(existing.id),
-      });
+      const versionTag = await this.client.nextVersionTag(existing.id);
+      await this.client.updateFile(existing.id, { file: blob, versionTag });
+      // (What was written is what its new version says: the next write compares against it without a download.)
+      const written = Promise.resolve(normalize(JSON.parse(JSON.stringify(value))));
+      descriptorReads.set(existing.id, { stamp: versionTag, value: written, said: Promise.resolve(says) });
       return;
     }
     await this.client.createFile({
