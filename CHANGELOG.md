@@ -1,5 +1,11 @@
 # thatopen-services
 
+## 0.37.6
+
+### Patch Changes
+
+- 55afcf0: History: a document's history kept in pieces (sealed parts and change files) is read whole by the timeline.
+
 ## 0.37.5
 
 ### Patch Changes
