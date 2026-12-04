@@ -326,7 +326,7 @@ export class ProjectDocuments {
     author: string,
   ): Promise<void> {
     const doc = new ProjectHistory(this.client, this.projectId).document(folderId);
-    const first = (await doc.timeline()).length === 0;
+    const first = (await doc.timeline({ changes: false })).length === 0;
     await doc.sync({
       author: author || 'unknown',
       source: 'platform',

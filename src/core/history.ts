@@ -62,6 +62,12 @@ export interface FlowVersion {
   /** ISO UTC. */
   timestamp: string;
   changes: FlowChange[];
+  /**
+   * Where the change list is when it was too long to carry in the history file itself (a model's first
+   * version lists every element): a file of the document's folder holding `FlowChange[]`, written once.
+   * {@link FlowDoc.timeline} reads it into `changes`; `counts` says how many either way.
+   */
+  changesFile?: string;
   counts: FlowCounts;
   /** Hidden-file id of the delta .frag; absent on the baseline and geometry-less versions. */
   deltaId?: string;
@@ -133,10 +139,26 @@ export interface FlowOrigin {
   recipeTitle?: string;
 }
 
-/** Wire shape of `revitflow_history.json`. */
+/**
+ * Wire shape of `revitflow_history.json`.
+ *
+ * A HISTORY IN PIECES (the native add-ins, 04-12): the file every sync rewrites keeps only the newest
+ * versions. The older ones are sealed, oldest first, in files of their own listed in `parts`
+ * (`revitflow_history_part_<k>.json`, each a `{ model, commits }`), and a long change list lives in
+ * the file its version's `changesFile` names. Both are written once and never again. A history that
+ * never grew past one file has neither, and reads as it always did.
+ */
 interface FlowHistoryFile {
   model: string;
+  parts?: FlowHistoryPart[];
   commits: FlowVersion[];
+}
+
+/** One sealed piece of a history: a file of the document's folder holding older versions. */
+interface FlowHistoryPart {
+  name: string;
+  /** How many versions it holds. */
+  commits?: number;
 }
 
 /** A connected document, as listed from the project. */
@@ -474,9 +496,16 @@ export class FlowDoc {
    * The document's versions, oldest first, ordered by the parent graph (not
    * by array position, which concurrent writers do not keep meaningful).
    * Each version gets its `ordinal` filled in.
+   *
+   * The WHOLE history, also when the writer split it: the sealed parts in
+   * order, then the history file, and every change list kept in a file of its
+   * own read into its version's `changes`, all side by side. Give
+   * `{ changes: false }` when only the versions matter (how many, which is the
+   * head): the long change lists then stay unread, `changes` empty and
+   * `changesFile` saying where they are; `counts` is right either way.
    */
-  async timeline(): Promise<FlowVersion[]> {
-    const history = await this.#readHistory();
+  async timeline(options?: { changes?: boolean }): Promise<FlowVersion[]> {
+    const history = await this.#readWholeHistory(options?.changes ?? true);
     return orderByGraph(history?.commits ?? []);
   }
 
@@ -808,7 +837,17 @@ export class FlowDoc {
       if (freshHead && !version.parents) version.parents = [freshHead.guid];
     }
     history.commits.push(version);
-    await this.#writeJson(folderId, HISTORY_FILE, history);
+    // Written back as read, plus the new version: a split history keeps its `parts` and each version its
+    // `changesFile` (the sealed pieces are never touched here). Only the `ordinal` the graph walk above
+    // filled in stays out: it is a position in what was read, never stored.
+    await this.#writeJson(folderId, HISTORY_FILE, {
+      ...history,
+      commits: history.commits.map((v) => {
+        const stored = { ...v };
+        delete stored.ordinal;
+        return stored;
+      }),
+    });
     return version;
   }
 
@@ -933,8 +972,53 @@ export class FlowDoc {
     return JSON.parse(text) as T;
   }
 
+  /** The history FILE, as stored: what a sync appends to (its head is always in it). */
   #readHistory(): Promise<FlowHistoryFile | undefined> {
     return this.#readJson<FlowHistoryFile>(HISTORY_FILE);
+  }
+
+  /**
+   * The whole history: the sealed parts (oldest first), then the history file's own versions, and with
+   * `changes` the long change lists read from their files. Parts and change lists are read side by
+   * side, and kept like any JSON read (they are written once, so a second timeline downloads nothing).
+   * A history in one file comes back exactly as stored. A piece the history names but the folder does
+   * not hold is listed again once (it may be newer than the listing), then left out; a piece that
+   * fails to download is an error, as any failed read is here.
+   */
+  async #readWholeHistory(changes: boolean): Promise<FlowHistoryFile | undefined> {
+    const history = await this.#readHistory();
+    if (!history) return undefined;
+    const parts = Array.isArray(history.parts) ? history.parts : [];
+    const outside = (commits: FlowVersion[]) =>
+      changes ? commits.filter((c) => c.changesFile && !(c.changes ?? []).length) : [];
+    const own = history.commits ?? [];
+    if (!parts.length && !outside(own).length) return history;
+
+    let listedAgain = false;
+    const listed = async (names: string[]) => {
+      if (listedAgain) return;
+      const files = await this.#files();
+      if (names.every((name) => files.some((f) => f.name === name))) return;
+      listedAgain = true;
+      this.#filesListed = undefined;
+    };
+
+    await listed(parts.map((part) => part.name));
+    const older = await Promise.all(
+      parts.map(async (part) => (await this.#readJson<FlowHistoryFile>(part.name))?.commits ?? []),
+    );
+    const commits = [...older.flat(), ...own];
+    const lists = outside(commits);
+    await listed(lists.map((commit) => commit.changesFile!));
+    await Promise.all(
+      lists.map(async (commit) => {
+        const list = await this.#readJson<FlowChange[]>(commit.changesFile!);
+        if (Array.isArray(list)) commit.changes = list;
+      }),
+    );
+    const whole: FlowHistoryFile = { ...history, commits };
+    delete whole.parts;
+    return whole;
   }
 
   async #writeJson(
