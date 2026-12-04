@@ -425,7 +425,8 @@ function sharedRun(to: 'frag' | 'ifc') {
     const replacedNow = new Set<string>();
     const withoutHostMade = (attrs: Record<string, string>) => {
       if (!('HostMade' in attrs)) return attrs;
-      const { HostMade: _hostMade, ...rest } = attrs;
+      const rest = { ...attrs };
+      delete rest.HostMade;
       return rest;
     };
     /** Whether a print made before still says this change: as printed now, or as it was printed (with `HostMade`). */
