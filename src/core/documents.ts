@@ -22,6 +22,7 @@
  * limited — interfaces may offer to convert it into a document.
  */
 import type { EngineServicesClient } from './client';
+import { versionTagAfter } from './client';
 // (Used inside methods only, so the cycle with history.ts, which imports this module, is harmless.)
 import { ProjectHistory } from './history';
 
@@ -172,7 +173,193 @@ function idOf(item: { _id?: unknown; id?: unknown }): string {
  * document by.
  */
 /** The descriptors read, by their file: kept while the file's last change is the same (see `#readDescriptor`). */
-const descriptorReads = new Map<string, { stamp: string; value: Promise<DocumentDescriptor | null> }>();
+const descriptorReads = new Map<
+  string,
+  {
+    stamp: string;
+    value: Promise<DocumentDescriptor | null>;
+    /** A copy taken when it was read: what that version says, whatever a caller does to `value` after. */
+    pristine: Promise<DocumentDescriptor | null>;
+    said: Promise<string | null>;
+  }
+>();
+
+/** A plain value with every object's keys in a stable order. */
+const sorted = (value: unknown): unknown =>
+  Array.isArray(value)
+    ? value.map(sorted)
+    : value && typeof value === 'object'
+      ? Object.fromEntries(
+          Object.keys(value as object)
+            .sort()
+            .map((key) => [key, sorted((value as Record<string, unknown>)[key])]),
+        )
+      : value;
+
+/** Whether two plain values say the same, whatever the order of their keys. */
+const sameValue = (a: unknown, b: unknown) => JSON.stringify(sorted(a ?? null)) === JSON.stringify(sorted(b ?? null));
+
+const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+/**
+ * A descriptor as one string that only changes when what it says changes: keys in a stable order and views in a stable
+ * order (they are in no particular order), read as any reader reads it (`normalize`). Two descriptors that say the same
+ * give the same string, whoever wrote them and in whatever order.
+ */
+export function descriptorSays(descriptor: unknown): string | null {
+  let plain: unknown;
+  try {
+    plain = JSON.parse(JSON.stringify(descriptor ?? null));
+  } catch {
+    return null;
+  }
+  const read = normalize(plain);
+  if (!read) return null;
+  const views = read.views.map((view) => JSON.stringify(sorted(view))).sort();
+  return JSON.stringify(sorted({ ...read, views: [] })) + views.join('\n');
+}
+
+/**
+ * 🔴 ONE DESCRIPTOR PER FOLDER, THE SAME ONE FOR EVERY READER (04-12, DEV: 8 folders of a project with TWO `document.json`,
+ * made in the same millisecond by two first writes at once; each reader took whichever its listing gave first, and one
+ * app showed the document without its views). The live `document.json` files of a folder, the FIRST one is the
+ * document's: the smallest id (ids grow with time: the oldest, the one the listings give first and every later write
+ * went to). Every reader and writer, in every app, picks it the same way; the others only add what it lacks
+ * ({@link mergeDescriptors}).
+ */
+export function descriptorFilesInOrder<T>(items: readonly T[]): T[] {
+  const id = (item: T) => idOf(item as never);
+  return items
+    .filter((item) => {
+      const it = item as { name?: unknown; archived?: unknown };
+      return String(it.name ?? '') === DOCUMENT_FILE && !it.archived;
+    })
+    .sort((a, b) => (id(a) < id(b) ? -1 : id(a) > id(b) ? 1 : 0));
+}
+
+/**
+ * The document a folder with more than one descriptor says: the first one ({@link descriptorFilesInOrder}) as it is,
+ * plus what only the others say: a view of a format it has none of, a field it does not have. Never a field or a view
+ * of the first one replaced. With no others, the first one itself.
+ */
+export function mergeDescriptors(first: DocumentDescriptor, ...others: DocumentDescriptor[]): DocumentDescriptor {
+  if (!others.length) return first;
+  const merged: DocumentDescriptor = { ...first, views: [...first.views] };
+  const fields = merged as unknown as Record<string, unknown>;
+  for (const other of others) {
+    for (const [key, value] of Object.entries(other)) {
+      if (key !== 'views' && fields[key] === undefined && value !== undefined) fields[key] = value;
+    }
+    for (const view of other.views ?? []) {
+      if (!merged.views.some((v) => v.format === view.format)) merged.views.push(view);
+    }
+  }
+  return merged;
+}
+
+/**
+ * 🔴 A WRITE THAT MET ANOTHER'S IS SAID AGAIN OVER WHAT IS THERE NOW, NEVER OVER IT (04-12, DEV: five writers adding a
+ * view each to the same document at once, three or four answered 409 on the version tag and lost their view; of the
+ * ones that went through, one undid the other's). `mine` is what a writer wants, made from `base` (what it read);
+ * `current` is what the document says now. What the writer changed from `base` is applied to `current`: a field it
+ * changed, a view of a format it added, changed or removed (views go by format, one per format). Everything else is
+ * `current`'s: another writer's view is never dropped, and one the writer removed that the other changed meanwhile
+ * stays. Without `base` (unreadable), `mine`'s fields and views are laid over `current`, nothing removed.
+ */
+export function rebaseDescriptor(
+  mine: DocumentDescriptor,
+  base: DocumentDescriptor | null | undefined,
+  current: DocumentDescriptor | null | undefined,
+): DocumentDescriptor {
+  if (!current) return mine;
+  const fields: Record<string, unknown> = { ...current };
+  const own = mine as unknown as Record<string, unknown>;
+  const before = (base ?? {}) as unknown as Record<string, unknown>;
+  for (const key of new Set([...Object.keys(own), ...Object.keys(before)])) {
+    if (key === 'views' || key === 'schema') continue;
+    if (base ? sameValue(own[key], before[key]) : own[key] === undefined) continue;
+    if (own[key] === undefined) delete fields[key];
+    else fields[key] = own[key];
+  }
+  const byFormat = (views: readonly DocumentView[] | undefined) => {
+    const found = new Map<string, DocumentView>();
+    for (const view of views ?? []) if (!found.has(view.format)) found.set(view.format, view);
+    return found;
+  };
+  const mineViews = byFormat(mine.views);
+  const baseViews = byFormat(base?.views);
+  const currentViews = byFormat(current.views);
+  const views: DocumentView[] = [];
+  for (const format of new Set([...currentViews.keys(), ...mineViews.keys()])) {
+    const m = mineViews.get(format);
+    const b = baseViews.get(format);
+    const c = currentViews.get(format);
+    const taken =
+      base && sameValue(m, b)
+        ? c // (not the writer's change: what is there now, even none)
+        : m ?? (base && sameValue(c, b) ? undefined : c); // (removed by the writer: unless another changed it meanwhile)
+    if (taken) views.push(taken);
+  }
+  return { ...(fields as unknown as DocumentDescriptor), schema: DOCUMENT_SCHEMA, views };
+}
+
+/** The `document.json` moved on since it was listed: another writer's version came first. Treated as the platform's 409. */
+class DescriptorMovedOn extends Error {
+  readonly status = 409;
+  constructor() {
+    super('The document.json has a newer version than the one read');
+  }
+}
+
+/** A write that met another writer's: the platform's 409 on the version tag (`Duplicated entry`), or {@link DescriptorMovedOn}. */
+const metAnotherWrite = (error: unknown) => (error as { status?: unknown } | null)?.status === 409;
+
+/** The tags of the versions a listing gives of a file, the archived ones aside. */
+const liveTagsOf = (versions: unknown): string[] | undefined =>
+  Array.isArray(versions)
+    ? (versions as { tag?: unknown; versionTag?: unknown; archived?: unknown }[])
+        .filter((one) => !one.archived)
+        .map((one) => String(one.tag ?? one.versionTag ?? ''))
+    : undefined;
+
+/** The tags of `now` that are not among `known`, counted (a tag twice where it was once is one more). */
+const notAmong = (now: readonly string[], known: readonly string[]): string[] => {
+  const left = new Map<string, number>();
+  for (const tag of known) left.set(tag, (left.get(tag) ?? 0) + 1);
+  return now.filter((tag) => {
+    const n = left.get(tag) ?? 0;
+    if (n > 0) left.set(tag, n - 1);
+    return n === 0;
+  });
+};
+
+/**
+ * One entry per folder from descriptors read one per `document.json`: a folder with several gives what they say
+ * together ({@link mergeDescriptors}, the smallest file id first), where its first one was listed.
+ */
+function oneByFolder(found: readonly (DocumentInfo & { fileId: string })[]): DocumentInfo[] {
+  const byFolder = new Map<string, (DocumentInfo & { fileId: string })[]>();
+  for (const one of found) byFolder.set(one.folderId, [...(byFolder.get(one.folderId) ?? []), one]);
+  return [...byFolder.entries()].map(([folderId, all]) => {
+    if (all.length === 1) return { folderId, descriptor: all[0].descriptor };
+    const [first, ...others] = descriptorFilesInOrder(
+      all.map((one) => ({ _id: one.fileId, name: DOCUMENT_FILE, descriptor: one.descriptor })),
+    ).map((one) => one.descriptor);
+    return { folderId, descriptor: mergeDescriptors(first, ...others) };
+  });
+}
+
+/**
+ * A kept read: a copy of it and what it says (`descriptorSays`), both taken when it was read, before any caller could
+ * change the object it gives.
+ */
+const keptOf = (stamp: string, value: Promise<DocumentDescriptor | null>) => {
+  const pristine = value.then((descriptor) => (descriptor ? (JSON.parse(JSON.stringify(descriptor)) as DocumentDescriptor) : null));
+  const said = pristine.then((descriptor) => (descriptor ? descriptorSays(descriptor) : null));
+  pristine.catch(() => undefined);
+  said.catch(() => undefined);
+  return { stamp, value, pristine, said };
+};
 
 /** The platform answered that it has no `GET /item/documents`: not asked again in this page. */
 let descriptorsRouteMissing = false;
@@ -187,6 +374,14 @@ export const stampOf = (item: unknown): string | undefined => {
   const stamp = newest?.tag ?? it.versionTag;
   return stamp === undefined || stamp === null ? undefined : String(stamp);
 };
+
+/** A folder's `document.json` as listed: its id, its newest version, its versions' tags; and any other a race left. */
+interface DescriptorFile {
+  id: string;
+  stamp?: string;
+  tags?: string[];
+  others: { id: string; stamp?: string }[];
+}
 
 export class ProjectDocuments {
   constructor(
@@ -220,19 +415,18 @@ export class ProjectDocuments {
     // per folder, and the panels of one Coordinator load asked several
     // times: past the platform's 100 a minute with ~30 documents (429s, 13-10).
     const files = await this.client.listFiles({ projectId: this.projectId });
-    const descriptors = files.filter(
-      (item) => String((item as { name?: unknown }).name ?? '') === DOCUMENT_FILE,
-    );
+    const descriptors = files.filter((item) => descriptorFilesInOrder([item]).length > 0);
     const found = await Promise.all(
       descriptors.map(async (item) => {
         const where = item as { folderId?: unknown; parentFolderId?: unknown };
         const folderId = String(where.folderId ?? where.parentFolderId ?? '');
         if (!folderId) return null;
-        const descriptor = await this.#readDescriptor(idOf(item as never), stampOf(item));
-        return descriptor ? { folderId, descriptor } : null;
+        const fileId = idOf(item as never);
+        const descriptor = await this.#readDescriptor(fileId, stampOf(item));
+        return descriptor ? { folderId, fileId, descriptor } : null;
       }),
     );
-    return found.filter((d): d is DocumentInfo => d !== null);
+    return oneByFolder(found.filter((d) => d !== null));
   }
 
   /**
@@ -344,7 +538,12 @@ export class ProjectDocuments {
   async descriptor(folderId: string): Promise<DocumentDescriptor | null> {
     const file = await this.#descriptorFile(folderId);
     if (!file) return null;
-    return this.#readDescriptor(file.id, file.stamp);
+    const first = this.#readDescriptor(file.id, file.stamp);
+    if (!file.others.length) return first;
+    // (A folder with more than one: what they say together, the first one's first; see `descriptorFilesInOrder`.)
+    const all = await Promise.all([first, ...file.others.map((other) => this.#readDescriptor(other.id, other.stamp))]);
+    const [one, ...rest] = all.filter((d): d is DocumentDescriptor => d !== null);
+    return one ? mergeDescriptors(one, ...rest) : null;
   }
 
   /**
@@ -367,17 +566,17 @@ export class ProjectDocuments {
       }
       throw error;
     }
-    const found: DocumentInfo[] = [];
+    const found: (DocumentInfo & { fileId: string })[] = [];
     for (const one of answer?.documents ?? []) {
       const descriptor = normalize(one.descriptor);
       if (!descriptor || !one.folderId) continue;
       // Kept by its version, as a download would be: a later read one by one needs no request.
       if (one.fileId && one.versionTag) {
-        descriptorReads.set(one.fileId, { stamp: one.versionTag, value: Promise.resolve(descriptor) });
+        descriptorReads.set(one.fileId, keptOf(one.versionTag, Promise.resolve(descriptor)));
       }
-      found.push({ folderId: String(one.folderId), descriptor });
+      found.push({ folderId: String(one.folderId), fileId: String(one.fileId ?? ''), descriptor });
     }
-    return found;
+    return oneByFolder(found);
   }
 
   /**
@@ -390,7 +589,7 @@ export class ProjectDocuments {
     if (kept && kept.stamp === stamp) return kept.value;
     const value = this.#downloadDescriptor(fileId);
     if (stamp) {
-      descriptorReads.set(fileId, { stamp, value });
+      descriptorReads.set(fileId, keptOf(stamp, value));
       value.catch(() => {
         if (descriptorReads.get(fileId)?.value === value) descriptorReads.delete(fileId);
       });
@@ -440,32 +639,118 @@ export class ProjectDocuments {
    * create it first with {@link setDescriptor}.
    */
   async addView(folderId: string, view: DocumentView): Promise<void> {
-    const descriptor = await this.descriptor(folderId);
-    if (!descriptor) {
-      throw new Error(
-        'This folder has no document descriptor yet: call setDescriptor first.',
-      );
-    }
-    descriptor.views = [
-      ...descriptor.views.filter((v) => v.format !== view.format),
-      view,
-    ];
-    await this.setDescriptor(folderId, descriptor);
+    // (Replaced where it was: the same view added again says the same, and nothing is written. Made again over what the
+    // document says now when another writer's version came first: `#change`.)
+    await this.#change(folderId, (descriptor) => {
+      const at = descriptor.views.findIndex((v) => v.format === view.format);
+      const views =
+        at < 0
+          ? [...descriptor.views, view]
+          : descriptor.views
+              .map((v, i) => (i === at ? view : v))
+              .filter((v, i) => i === at || v.format !== view.format);
+      return { ...descriptor, views };
+    });
   }
 
   /** Says what a document is: writes its {@link DocumentType}. */
   async setType(folderId: string, type: DocumentType): Promise<void> {
-    const descriptor = await this.descriptor(folderId);
-    if (!descriptor) {
-      throw new Error(
-        'This folder has no document descriptor yet: call setDescriptor first.',
-      );
-    }
-    if (descriptor.type === type) return;
-    await this.setDescriptor(folderId, { ...descriptor, type });
+    await this.#change(folderId, (descriptor) => ({ ...descriptor, type }));
   }
 
-  /** Writes the descriptor, creating or replacing `document.json`. */
+  /**
+   * Changes a document's descriptor: `change` gets what it says now and gives what it should say. Written only when that
+   * says something else; when another writer's version comes first, `change` is made again of what is there then (a
+   * few times, waiting a little more each time), so neither write is lost. What a read → change → {@link setDescriptor}
+   * should be when the read may be old: `setDescriptor` takes its change from the version newest when it is called.
+   */
+  async updateDescriptor(
+    folderId: string,
+    change: (current: DocumentDescriptor) => DocumentDescriptor,
+  ): Promise<void> {
+    await this.#change(folderId, (current) => change(current));
+  }
+
+  /**
+   * How a write that met another writer's (`rebaseDescriptor`) is tried again: this many times in all, waiting
+   * `waitMs`, doubled each time (2 s at most), with jitter (two writers waiting the same would meet again). A write is
+   * looked at again `settleMs` after it is done (see `#change`).
+   */
+  static writeRetry = { tries: 8, waitMs: 150, settleMs: 300 };
+
+  /**
+   * 🔴 EVERY UPDATE OF A `document.json` SURVIVES ANOTHER AT ONCE (04-12, DEV: 3–4 of 5 writers at once lost their view
+   * to a 409 on the version tag, and one that went through undid another's). Reads what the document says now (`file`
+   * and `read` as already listed and read, the first time), makes `change` of it and writes it as the next version, only
+   * if it says something else. The version is written only over the one read: the versions are listed again right
+   * before (one moved on: met) and the tag is the next of those (another writing it first: the platform's 409). Met,
+   * it waits, reads again and makes `change` of what is there now.
+   */
+  async #change(
+    folderId: string,
+    change: (current: DocumentDescriptor, attempt: number) => DocumentDescriptor,
+    first?: { file: DescriptorFile; read: DocumentDescriptor },
+  ): Promise<void> {
+    const { tries, waitMs, settleMs } = ProjectDocuments.writeRetry;
+    const wait = (ms: number) => new Promise((done) => setTimeout(done, ms * (0.5 + Math.random())));
+    for (let attempt = 1; ; attempt++) {
+      const file = attempt === 1 && first ? first.file : await this.#descriptorFile(folderId);
+      // (Read again, not kept: after a meeting the kept read of a tag may be this writer's own, another's has it too.)
+      if (file && attempt > 1) descriptorReads.delete(file.id);
+      const current = attempt === 1 && first ? first.read : file ? await this.#pristineOf(file) : null;
+      if (!file || !current) {
+        throw new Error(
+          'This folder has no document descriptor yet: call setDescriptor first.',
+        );
+      }
+      const changed = change(clone(current), attempt);
+      const next: DocumentDescriptor = { ...changed, schema: DOCUMENT_SCHEMA, views: changed.views ?? [] };
+      const says = descriptorSays(next);
+      if (says !== null && says === descriptorSays(current)) return;
+      let written: { before?: string[]; tag: string };
+      try {
+        written = await this.#writeVersionOf(file.id, next, says, file.tags);
+      } catch (error) {
+        if (attempt >= tries || !metAnotherWrite(error)) throw error;
+        await wait(Math.min(waitMs * 2 ** (attempt - 1), 2000));
+        continue;
+      }
+      // 🔴 AND THEN LOOKED AT AGAIN (DEV 04-12: five writers at once ALL got their version written, five `v2`: the platform's
+      // 409 on a tag it has already is not kept between writes that arrive together, and each undid the others). A moment
+      // after, its versions should be the ones it wrote after plus its own: any other is a writer that may not have seen
+      // this one, and the document is read again and this change made again over it (nothing, if it is there).
+      if (!written.before) return;
+      await wait(settleMs);
+      const after = liveTagsOf(await Promise.resolve().then(() => this.client.listVersions(file.id)).catch(() => undefined));
+      if (!after || !notAmong(after, [...written.before, written.tag]).length) return;
+      descriptorReads.delete(file.id);
+      if (attempt >= tries) {
+        console.warn('[documents] a document.json kept being written by others at once; its last write may not be the newest');
+        return;
+      }
+    }
+  }
+
+  /** What a listed `document.json` says, as a copy (with what only the folder's others say, `mergeDescriptors`). */
+  async #pristineOf(file: DescriptorFile): Promise<DocumentDescriptor | null> {
+    const one = async (it: { id: string; stamp?: string }) => {
+      const read = this.#readDescriptor(it.id, it.stamp);
+      const kept = it.stamp ? descriptorReads.get(it.id) : undefined;
+      const said = kept && kept.stamp === it.stamp ? await kept.pristine : await read;
+      return said ? clone(said) : null;
+    };
+    const read = await one(file);
+    if (!read || !file.others.length) return read;
+    const others = await Promise.all(file.others.map((other) => one(other).catch(() => null)));
+    return mergeDescriptors(read, ...others.filter((d): d is DocumentDescriptor => d !== null));
+  }
+
+  /**
+   * Writes the descriptor, creating or replacing `document.json`. A descriptor that says what the newest version
+   * already says ({@link descriptorSays}: same content, whatever the order of its keys and views) is not written:
+   * every version of `document.json` is listed with the project's files, and identical ones only make every list
+   * slower (DEV 04-12: 3,155 of a project's 3,367 versions were the same descriptors written again on every open).
+   */
   async setDescriptor(
     folderId: string,
     descriptor: Omit<DocumentDescriptor, 'schema'> &
@@ -481,10 +766,16 @@ export class ProjectDocuments {
     });
     const existing = await this.#descriptorFile(folderId);
     if (existing) {
-      descriptorReads.delete(existing.id);
-      await this.client.updateFile(existing.id, {
-        file: blob,
-        versionTag: await this.client.nextVersionTag(existing.id),
+      // (A read that fails is not «the same»: then it is written, as before.)
+      const base = await this.#pristineOf(existing).catch(() => undefined);
+      if (!base) {
+        await this.#writeVersion(existing.id, value, descriptorSays(value));
+        return;
+      }
+      // (What the caller changed is from the version listed now. Met another writer: said again over what is there then.)
+      await this.#change(folderId, (current, attempt) => (attempt === 1 ? value : rebaseDescriptor(value, base, current)), {
+        file: existing,
+        read: base,
       });
       return;
     }
@@ -495,6 +786,74 @@ export class ProjectDocuments {
       parentFolderId: folderId,
       projectId: this.projectId,
     });
+    await this.#leaveOne(folderId);
+  }
+
+  /** A new version of a `document.json` saying `value`, kept as read: the next write compares against it without a download. */
+  async #writeVersion(fileId: string, value: DocumentDescriptor, says: string | null): Promise<void> {
+    await this.#writeVersionOf(fileId, value, says);
+  }
+
+  /** `#writeVersion`, saying which versions it wrote after (when they could be listed) and its tag. */
+  async #writeVersionOf(
+    fileId: string,
+    value: DocumentDescriptor,
+    says: string | null,
+    listed?: string[],
+  ): Promise<{ before?: string[]; tag: string }> {
+    descriptorReads.delete(fileId);
+    // (Its versions now: one that was not listed when it was read is another writer's, and this would undo it. The tag
+    // is the next of these, so one written from here on takes it first and this one answers 409.)
+    const versions = await Promise.resolve()
+      .then(() => this.client.listVersions(fileId))
+      .catch(() => undefined);
+    const now = liveTagsOf(versions);
+    if (now && listed && notAmong(now, listed).length) throw new DescriptorMovedOn();
+    const versionTag = versions ? versionTagAfter(versions) : await this.client.nextVersionTag(fileId);
+    await this.client.updateFile(fileId, {
+      file: new Blob([JSON.stringify(value)], { type: 'application/json' }),
+      versionTag,
+    });
+    const written = Promise.resolve(normalize(JSON.parse(JSON.stringify(value))));
+    descriptorReads.set(fileId, { ...keptOf(versionTag, written), said: Promise.resolve(says) });
+    return { before: now, tag: versionTag };
+  }
+
+  /**
+   * 🔴 A FIRST WRITE LEAVES ONE `document.json` (04-12, DEV: two pages making the same document at once each found none
+   * and each created one, in the same millisecond). After creating, the folder is listed again: with more than one, the
+   * first one ({@link descriptorFilesInOrder}) takes what only the others say ({@link mergeDescriptors}) and the others
+   * are archived. Whichever writer lists last sees both, so at least one of them does this, in any page or app; two
+   * doing it at once write the same and archive the same. If it fails, nothing is lost: readers read them together.
+   */
+  async #leaveOne(folderId: string): Promise<void> {
+    try {
+      const file = await this.#descriptorFile(folderId);
+      if (!file?.others.length) return;
+      const all = [file, ...file.others];
+      const read = await Promise.all(all.map((one) => this.#downloadDescriptor(one.id).catch(() => undefined)));
+      const first = read[0];
+      // (The first one unreadable: nothing is merged nor archived, rather than lose what the others say.)
+      if (!first) return;
+      const merged = mergeDescriptors(first, ...read.slice(1).filter((d): d is DocumentDescriptor => !!d));
+      const says = descriptorSays(merged);
+      if (says !== descriptorSays(first)) {
+        // (The other writer doing the same at once takes the version first: 409. Then the first one says it already.)
+        const wrote = await this.#writeVersion(file.id, merged, says).then(
+          () => true,
+          async () => descriptorSays(await this.#downloadDescriptor(file.id).catch(() => null)) === says,
+        );
+        if (!wrote) return;
+      }
+      for (let i = 1; i < all.length; i++) {
+        // (Only one that was read: an unreadable one may say something not merged.)
+        if (!read[i]) continue;
+        descriptorReads.delete(all[i].id);
+        await this.client.archiveFile(all[i].id).catch(() => undefined);
+      }
+    } catch (error) {
+      console.warn('[documents] a folder was left with more than one document.json', error);
+    }
   }
 
   /**
@@ -593,17 +952,18 @@ export class ProjectDocuments {
     return undefined;
   }
 
-  async #descriptorFile(
-    folderId: string,
-  ): Promise<{ id: string; stamp?: string } | undefined> {
+  async #descriptorFile(folderId: string): Promise<DescriptorFile | undefined> {
     // (Its folder's listing, not the project's: 0.23 s against 3.6 s in DEV's beta project, and the project's was not
     // shared, every reader paid it; Coordinator 4-11.)
     if (!folderId) return undefined;
     const items = await this.client.listFiles({ folderId, versions: true });
-    const found = items.find(
-      (item) => String((item as { name?: unknown }).name ?? '') === DOCUMENT_FILE,
-    );
-    return found ? { id: idOf(found as never), stamp: stampOf(found) } : undefined;
+    // (The document's one, and any other a race left: `descriptorFilesInOrder`.)
+    const [found, ...others] = descriptorFilesInOrder(items).map((item) => ({
+      id: idOf(item as never),
+      stamp: stampOf(item),
+      tags: liveTagsOf((item as { versions?: unknown }).versions),
+    }));
+    return found ? { ...found, others } : undefined;
   }
 }
 

@@ -114,6 +114,21 @@ function parseRetryAfter(response: Response): number | undefined {
 }
 
 /**
+ * The tag the version after `versions` gets (the rule of {@link EngineServicesClient.nextVersionTag}): one more than
+ * the highest `v<n>`, and never less than their number plus one.
+ */
+export function versionTagAfter(
+  versions: readonly { tag?: unknown; versionTag?: unknown }[],
+): string {
+  let highest = 0;
+  for (const v of versions) {
+    const m = /^v(\d{1,6})$/.exec(String(v.tag ?? v.versionTag ?? ''));
+    if (m) highest = Math.max(highest, Number(m[1]));
+  }
+  return `v${Math.max(highest, versions.length) + 1}`;
+}
+
+/**
  * Only network failures, rate limits and server errors are worth repeating.
  * Retrying a 400/401/403/404 burns quota on a request that cannot succeed —
  * and on 429 it is what turns a rate limit into an outage.
@@ -2027,12 +2042,7 @@ export class EngineServicesClient {
     } catch {
       return `v-${Date.now()}`; // unreadable: unique beats short, never a collision
     }
-    let highest = 0;
-    for (const v of versions) {
-      const m = /^v(\d{1,6})$/.exec(String(v.tag ?? v.versionTag ?? ''));
-      if (m) highest = Math.max(highest, Number(m[1]));
-    }
-    return `v${Math.max(highest, versions.length) + 1}`;
+    return versionTagAfter(versions);
   }
 
   async listVersions(
