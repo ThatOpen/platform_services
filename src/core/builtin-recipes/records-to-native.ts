@@ -366,6 +366,8 @@ function sharedRun(to: 'frag' | 'ifc') {
     const seen = new Set<string>();
     /** A curtain wall's panels made as families of their own shape, their cells left empty (see 2b). */
     const shapedPanels = new Set<string>();
+    /** A wall's own holes, cut as Wall Openings once the walls are made (see «its own big holes» below). */
+    const wallHolesLater: { key: string; host: string; box: number[] }[] = [];
 
     /**
      * Adds once per source key. One already made is KEPT when the source asks for the same thing it
@@ -1172,7 +1174,14 @@ function sharedRun(to: 'frag' | 'ifc') {
             const a0 = Math.min(...hole.map((h) => h[0])), a1 = Math.max(...hole.map((h) => h[0])), z0 = Math.min(...hole.map((h) => h[1])), z1 = Math.max(...hole.map((h) => h[1]));
             // (Any of them in it at all: a hole two windows share, cut as a rectangle, and the modelling tool deleted both — racbasic
             // and Savoyvilla r36, 5 windows missing.)
-            return boxes.some((b) => Math.min(a1, b[1]) - Math.max(a0, b[0]) > 0.01 && Math.min(z1, b[3]) - Math.max(z0, b[2]) > 0.01);
+            const inIt = boxes.filter((b) => Math.min(a1, b[1]) - Math.max(a0, b[0]) > 0.01 && Math.min(z1, b[3]) - Math.max(z0, b[2]) > 0.01);
+            if (!inIt.length) return false;
+            // 🔴 BUT A HOLE FAR BIGGER THAN WHAT IS IN IT IS THE WALL'S OWN (the cabin's south wall, 07-12: one 3.8 × 3.75 m opening,
+            // four windows and a frame in it, 62 % of it; each window cutting its own left 2.2 m³ of wall between them): kept in
+            // its outline. What it held, with no wall left to host it, the applier places again free-standing where the file has it.
+            const area = Math.max(1e-6, (a1 - a0) * (z1 - z0));
+            const covered = inIt.reduce((t, b) => t + Math.max(0, Math.min(a1, b[1]) - Math.max(a0, b[0])) * Math.max(0, Math.min(z1, b[3]) - Math.max(z0, b[2])), 0);
+            return covered >= 0.9 * area;
           };
           const free = (whole.holes ?? []).filter((h) => !filled(h));
           // (And with none left: its outline still says a notch its top cannot — Savoyvilla's lintel wall, 2.4 m³ for 1.5.)
@@ -1382,6 +1391,28 @@ function sharedRun(to: 'frag' | 'ifc') {
       }
       if (typeof process !== 'undefined' && process.env?.RECIPE_WALL?.split(",").includes(record.item.guid ?? "")) console.error(`[wall-attrs] ${JSON.stringify(attrs).slice(0, 1500)} style ${JSON.stringify(styles.get(lookRef)?.params ?? null).slice(0, 800)}`);
       if (add(`${key(record.id)}#${sg.i}`, attrs)) wallCount++;
+      // 🔴 AND THE VOIDS THE FILE SAYS CUT IT (`cutBy`: the cabin's south wall, 07-12, cut by a void form drawn on its face — one
+      // 3.75 × 3.75 m opening, four windows and a frame in it; each window cutting only its own left 2.2 m³ of wall between them):
+      // each void standing up on the wall's face, as the modelling tool's Wall Opening of its outline.
+      const voidCutters = record.params.cutBy ?? innerJson<{ cutBy?: unknown }>(record, 'run')?.cutBy;
+      for (const cutter of Array.isArray(voidCutters) ? (voidCutters as unknown[]) : []) {
+        const v = records.find((one) => one.id === cutter);
+        if (!v || v.kind !== 'extrusion' || v.params.of !== 'form') continue;
+        const its = innerJson<ExtrusionBody & { void?: boolean; depth?: number; on?: { origin?: number[]; u?: number[]; v?: number[] } }>(v, 'extrusion');
+        const on = its?.on;
+        if (!its?.void || !on?.u || !on.v || Math.abs(on.v[2] ?? 0) < 0.99) continue;
+        const o = on.origin ?? [0, 0, 0];
+        const lv = levels.get(String(its.level ?? v.params.level ?? ''));
+        const corners = (its.profile?.outline?.curves ?? []).flatMap((c) => (c.from ? [c.from] : []));
+        if (corners.length < 3) continue;
+        // (As deep as the void is, out of its plane along u × v: the cabin's cut only its 5 cm of cladding, the frame behind it
+        // left standing — cut through the whole wall, its 25 cm went too. Its outline at both faces.)
+        const u = on.u, w = on.v, n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+        const deep = Number(its.depth ?? v.params.depth) || 0;
+        const box = [0, deep].flatMap((t) => corners.flatMap((c) => [o[0] + u[0] * c[0] + w[0] * c[1] + n[0] * t, o[1] + u[1] * c[0] + w[1] * c[1] + n[1] * t, (lv?.at ?? 0) + o[2] + u[2] * c[0] + w[2] * c[1] + n[2] * t + shapeDz]));
+        wallHolesLater.push({ key: `${key(record.id)}#${sg.i}:${v.id}`, host: `${key(record.id)}#${sg.i}`, box });
+        if (typeof process !== 'undefined' && process.env?.RECIPE_TRACE) console.error(`[wall-void] ${record.item.guid} ${record.item.name ?? ''}: cut by ${v.id}, ${corners.length} corners, ${deep} m deep`);
+      }
       // Its other pieces (a wall the file cut through, top to bottom), each a wall of the same type by its outline.
       pieceProfiles.forEach((profile, k) => { if (add(`${key(record.id)}#${sg.i}p${k + 1}`, { ...attrs, Profile: profile })) wallCount++; });
     }
@@ -1529,6 +1560,17 @@ function sharedRun(to: 'frag' | 'ifc') {
           empty.push({ along: (cellAlong + g0) * s, up: (cellUp + b0) * s });
           shapedPanels.add(panel.gid);
         }
+        // 🔴 AND ITS SLOPED BARS (a gable's raking edges: the cabin's «Glazed gable with black frame», 07-12): the modelling tool's
+        // grid draws vertical and horizontal mullions only, and the file's bars up the slopes were not there (2 of 39 members
+        // uncovered). A member neither upright nor level — wider than a bar both along the wall and up it — is made from its shape.
+        for (const el of shapes.elements.values()) {
+          if (el.parent !== record.item.guid || !/^IFCMEMBER$/i.test(el.ifcClass)) continue;
+          const pts = shapePoints(shapes, el.gid);
+          if (pts.length < 4) continue;
+          const al = pts.map((p) => (p[0] - seg.from[0]) * d[0] + (p[1] - seg.from[1]) * d[1]), zs = pts.map((p) => p[2]);
+          const spanAlong = Math.max(...al) - Math.min(...al), spanUp = Math.max(...zs) - Math.min(...zs);
+          if (spanAlong > 0.25 && spanUp > 0.25) shapedPanels.add(el.gid);
+        }
       }
       // 🔴 ITS PANELS THAT ARE ANOTHER SHEET (rac_advanced 13-11: «System Panel:Solid», 60 mm, among its 25 mm glass, all made glass and
       // 4 cm off): a plate thicker or thinner than the wall's usual, or standing elsewhere across it, its cell given a panel of its own —
@@ -1566,6 +1608,32 @@ function sharedRun(to: 'frag' | 'ifc') {
           if (others.length && env.RECIPE_TRACE) console.error(`[curtain-others] ${record.item.guid}: ${others.length} panel(s) of another sheet (${[...new Set(others.map((o) => `${o.name} ${(o.thickness / s * 1000).toFixed(0)} mm`))].join(', ')})`);
         }
       }
+      // 🔴 WHICH BARS RUN THROUGH WHERE THEY CROSS, AS THE FILE DRAWS THEM (the cabin's gable, 07-12: its horizontals stop at the
+      // uprights' faces, the modelling tool's ran on to their middles, 5 bars 3 to 6 cm «off»): each horizontal's ends against the
+      // uprights there — stopping at the near face, the uprights run through; reaching past it, the horizontals.
+      let join: 1 | 2 | undefined;
+      if (shapes && record.item.guid) {
+        const bars = [...shapes.elements.values()].filter((el) => el.parent === record.item.guid && /^IFCMEMBER$/i.test(el.ifcClass)).flatMap((el) => {
+          const pts = shapePoints(shapes, el.gid);
+          if (pts.length < 4) return [];
+          const al = pts.map((p) => (p[0] - seg.from![0]) * d[0] + (p[1] - seg.from![1]) * d[1]), zs = pts.map((p) => p[2]);
+          return [{ a0: Math.min(...al), a1: Math.max(...al), z0: Math.min(...zs), z1: Math.max(...zs) }];
+        });
+        const uprights = bars.filter((b) => b.z1 - b.z0 > 2 * (b.a1 - b.a0)), levelBars = bars.filter((b) => b.a1 - b.a0 > 2 * (b.z1 - b.z0));
+        let stops = 0, runs = 0;
+        for (const h of levelBars) {
+          const zm = (h.z0 + h.z1) / 2, am = (h.a0 + h.a1) / 2;
+          for (const end of [h.a0, h.a1]) {
+            const u = uprights.find((b) => b.z0 <= zm && b.z1 >= zm && end >= b.a0 - 0.003 && end <= b.a1 + 0.003);
+            if (!u) continue;
+            const near = Math.abs(u.a0 - am) < Math.abs(u.a1 - am) ? u.a0 : u.a1;
+            if (Math.abs(end - near) < 0.003) stops++; else runs++;
+          }
+        }
+        if (stops >= 4 && runs === 0) join = 1;
+        else if (runs >= 4 && stops === 0) join = 2;
+        if (env.RECIPE_TRACE) console.error(`[curtain-join] ${record.item.guid}: horizontals stop at ${stops} upright(s), run into ${runs} → ${join ?? "the type's"}`);
+      }
       const attrs: Record<string, string> = {
         CategoryId: CATEGORY.walls,
         Type: nativeOf(record)?.type ?? String(lookRef),
@@ -1574,6 +1642,7 @@ function sharedRun(to: 'frag' | 'ifc') {
         BaseOffset: num(base * s),
         Height: num(height * s),
         Curtain: JSON.stringify({
+          ...(join ? { join } : {}),
           ...(others.length ? { others } : {}),
           along: along.map((a) => (a + g0) * s),
           up: up.map((u) => (u + b0) * s),
@@ -1592,32 +1661,74 @@ function sharedRun(to: 'frag' | 'ifc') {
       // ITS OUTLINE, where it is not its rectangle (a gable under a roof): the record's, inside
       // the bars like the rest of it, grown by half a bar out from every edge, laid in the
       // wall's plane from the grown start and base.
-      const outline = (body as { profile?: [number, number][] }).profile;
-      if (Array.isArray(outline) && outline.length >= 3) {
-        const area = outline.reduce((sum, p, i) => { const q = outline[(i + 1) % outline.length]; return sum + p[0] * q[1] - q[0] * p[1]; }, 0);
+      // (Each edge moved out by half its bar — an upright's on an upright edge, a horizontal's otherwise — or in, sign -1.)
+      const grownBy = (poly: [number, number][], sign: number): [number, number][] => {
+        const area = poly.reduce((sum, p, i) => { const q = poly[(i + 1) % poly.length]; return sum + p[0] * q[1] - q[0] * p[1]; }, 0);
         const out = area > 0 ? 1 : -1; // outward normal of edge (dx, dy) is out * (dy, -dx)
-        const k = outline.length;
-        const grown = outline.map((p, i) => {
-          const prev = outline[(i - 1 + k) % k], next = outline[(i + 1) % k];
+        const k = poly.length;
+        return poly.map((p, i) => {
+          const prev = poly[(i - 1 + k) % k], next = poly[(i + 1) % k];
           const edgeLine = (a: [number, number], b: [number, number]) => {
             const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy) || 1;
             const nx = (out * dy) / len, ny = (-out * dx) / len;
-            // Half a bar: an upright's on an upright edge, a horizontal's otherwise.
-            const half = Math.abs(nx) > Math.abs(ny) ? halfUp : halfAcross;
+            const half = sign * (Math.abs(nx) > Math.abs(ny) ? halfUp : halfAcross);
             return { p: [a[0] + nx * half, a[1] + ny * half], d: [dx, dy] };
           };
           const l1 = edgeLine(prev, p), l2 = edgeLine(p, next);
           const den = l1.d[0] * l2.d[1] - l1.d[1] * l2.d[0];
-          if (Math.abs(den) < 1e-12) return [l2.p[0], l2.p[1]];
+          if (Math.abs(den) < 1e-12) return [l2.p[0], l2.p[1]] as [number, number];
           const t = ((l2.p[0] - l1.p[0]) * l2.d[1] - (l2.p[1] - l1.p[1]) * l2.d[0]) / den;
-          return [l1.p[0] + t * l1.d[0], l1.p[1] + t * l1.d[1]];
+          return [l1.p[0] + t * l1.d[0], l1.p[1] + t * l1.d[1]] as [number, number];
         });
+      };
+      const outline = (body as { profile?: [number, number][] }).profile;
+      if (Array.isArray(outline) && outline.length >= 3) {
+        const grown = grownBy(outline, 1);
         const flat: number[] = [];
         for (const [a, up] of grown) {
           // [along, up] from the record's start and base: the start is half an upright before it.
           flat.push((seg.from[0] + d[0] * a) * s, (seg.from[1] + d[1] * a) * s, (level.at + base + halfAcross + up) * s);
         }
         attrs.Profile = JSON.stringify([flat]);
+      } else if (shapes && record.item.guid) {
+        // 🔴 OR ITS FILE'S OWN, WHEN THE RECORD HAS NONE (the cabin's «Glazed gable with black frame», 07-12: made a rectangle 7.5 m
+        // high under a ridge at 7.2, its top row of bars and panels in cells the file does not have — 10 pieces unmatched): the
+        // hull of its bars and panels in its plane, their outer edges, when it is clearly not the rectangle they span.
+        const nrm = [-d[1], d[0]];
+        const pts: [number, number][] = [];
+        for (const el of shapes.elements.values()) {
+          if (el.parent !== record.item.guid || !/^IFC(MEMBER|PLATE)$/i.test(el.ifcClass)) continue;
+          for (const p of shapePoints(shapes, el.gid)) {
+            const a = (p[0] - seg.from[0]) * d[0] + (p[1] - seg.from[1]) * d[1], across = (p[0] - seg.from![0]) * nrm[0] + (p[1] - seg.from![1]) * nrm[1];
+            if (a < -0.5 || a > L + 0.5 || Math.abs(across) > 0.5) continue;
+            pts.push([a, p[2] - shapeDz]);
+          }
+        }
+        // (Monotone chain, counter-clockwise.)
+        const sorted = pts.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
+        const cross = (o: number[], p: number[], q: number[]) => (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
+        const half = (list: [number, number][]) => { const h: [number, number][] = []; for (const p of list) { while (h.length >= 2 && cross(h[h.length - 2], h[h.length - 1], p) <= 1e-9) h.pop(); h.push(p); } h.pop(); return h; };
+        const hull = sorted.length >= 3 ? [...half(sorted), ...half([...sorted].reverse())] : [];
+        if (hull.length >= 3) {
+          const area = Math.abs(hull.reduce((sum, p, i) => { const q = hull[(i + 1) % hull.length]; return sum + p[0] * q[1] - q[0] * p[1]; }, 0)) / 2;
+          const as = hull.map((p) => p[0]), zs = hull.map((p) => p[1]);
+          const box = (Math.max(...as) - Math.min(...as)) * (Math.max(...zs) - Math.min(...zs));
+          if (box > 0 && area < 0.97 * box) {
+            // (Its corners only: a bar's mitre leaves crumbs a few cm long. The bars' outer edges, as the grid is laid from them.)
+            let corners = hull;
+            for (let again = true; again && corners.length > 3; ) {
+              again = false;
+              for (let i = 0; i < corners.length && corners.length > 3; i++) {
+                const p = corners[(i - 1 + corners.length) % corners.length], q = corners[i], r = corners[(i + 1) % corners.length];
+                const l1 = Math.hypot(q[0] - p[0], q[1] - p[1]), l2 = Math.hypot(r[0] - q[0], r[1] - q[1]);
+                const turn = Math.abs(cross(p, q, r)) / ((l1 * l2) || 1);
+                if (turn < 0.05 || Math.min(l1, l2) < 0.03) { corners = corners.filter((_, j) => j !== i); again = true; break; }
+              }
+            }
+            attrs.Profile = JSON.stringify([corners.flatMap(([a, z]) => [(seg.from![0] + d[0] * a) * s, (seg.from![1] + d[1] * a) * s, z * s])]);
+            if (env.RECIPE_TRACE) console.error(`[curtain-outline] ${record.item.guid}: ${corners.length} corners from its pieces, ${((area / box) * 100).toFixed(0)} % of its box`);
+          }
+        }
       }
       // 🔴 ONE CURTAIN TYPE, ONE MULLION: the type is made by its first wall, its borders with that wall's mullion; a
       // wall of the same name with another is a variant, «name · W x D» (Conference Center 24-10: the first of its
@@ -1907,6 +2018,10 @@ function sharedRun(to: 'frag' | 'ifc') {
     for (const record of records) {
       if (record.kind !== 'stair' || record.params.of !== 'stair') continue;
       stairRead++;
+      // 🔴 A NATIVE STAIR ONLY FOR ONE THE MODELLING TOOL MADE (its type named in the file, «Family:Type:Id»; the cabin 07-12): a stair of
+      // another tool has no type here to give it its treads, stringers and open risers — the cabin's oak stair came as a solid
+      // run, 1.66 m³ for 0.28, and its outdoor one, going down from its level, was refused. Those are made from their own shape.
+      if (!nativeOf(record)) continue;
       const body = innerJson<{
         start?: [number, number, number]; end?: [number, number, number]; rise?: number; level?: string;
         sketch?: { boundary?: [number, number][]; risers?: [[number, number], [number, number]][] };
@@ -2225,6 +2340,9 @@ function sharedRun(to: 'frag' | 'ifc') {
     for (const record of records) {
       if (record.kind !== 'run' || record.params.of !== 'railing') continue;
       railingRead++;
+      // (As a stair: native only when the modelling tool made it, its type named in the file. Another tool's, its type not here,
+      // came as the modelling tool's default rails and balusters — the cabin's four, 10 times their volume, 07-12: from its shape.)
+      if (!nativeOf(record)) continue;
       const body = innerJson<RunBody & { height?: number }>(record, 'run');
       const curves = body?.run?.line?.curves ?? [];
       const level = levels.get(String(body?.level ?? record.params.level ?? ''));
@@ -2259,6 +2377,10 @@ function sharedRun(to: 'frag' | 'ifc') {
       const on = levels.get(String(its?.level ?? one.params.level ?? ''));
       const outline = (its?.profile?.outline?.curves ?? []).flatMap((c) => (c.from ? [c.from] : []));
       if (!its?.void || !on || outline.length < 3) return [];
+      // (Not a door's or a window's own opening, which the file may write as a void form under the door's GUID: taken for a
+      // shaft, the door itself was dropped from the shapes — the cabin's first «White lacquered interior door», its family's
+      // shape with it, and so the other door of that family too, 07-12.)
+      if (shapes && one.item.guid && /^IFC(DOOR|WINDOW)$/i.test(shapes.elements.get(one.item.guid)?.ifcClass ?? '')) return [];
       const from = on.at + (Number(one.params.base) || 0);
       return [{ guid: one.item.guid, outline, from, to: from + (Number(its.depth ?? one.params.depth) || 0) }];
     });
@@ -2325,6 +2447,9 @@ function sharedRun(to: 'frag' | 'ifc') {
       if (typeof process !== 'undefined' && process.env?.RECIPE_SLAB === record.item.guid) console.error(`[slab] ${record.item.guid}: params ${JSON.stringify(record.params).slice(0, 600)} body ${JSON.stringify(body).slice(0, 1500)}`);
       const base =
         typeof record.params.base === 'number' ? record.params.base : 0;
+      // 🔴 A SLAB THAT GOES DOWN FROM ITS BASE (`below`, as Designer writes its floors: the cabin's 54, 07-12): its base is its TOP
+      // face. Taken for its bottom, every one came up by its own thickness (54 of 54 «off» by exactly 0.30, 0.25, 0.06 m…).
+      const below = (body as { below?: boolean } | null)?.below === true;
       const level = levels.get(String(body?.level ?? record.params.level ?? ''));
       const lookRef = record.params.lookRef;
       const loopOf = (curves?: CurveJson[]): number[] | null => {
@@ -2370,7 +2495,7 @@ function sharedRun(to: 'frag' | 'ifc') {
       // 🔴 THE OPENINGS THAT VOID IT (the converter since 24-10, `extrusion.cuts`: shafts and stair wells, lost before):
       // each cut straight down through it a hole of its loop, its outline's plan; one at a slant is not a hole.
       const cuts = [...((body as { cuts?: { outline?: number[][]; through?: number[] }[] } | null)?.cuts ?? [])];
-      const slabFrom = level.at + base, slabTo = slabFrom + (Number(record.params.depth) || 0);
+      const slabFrom = level.at + base - (below ? Number(record.params.depth) || 0 : 0), slabTo = slabFrom + (Number(record.params.depth) || 0);
       for (const shaft of voidForms) if (shaft.from < slabTo - 1e-3 && slabFrom < shaft.to - 1e-3) cuts.push({ outline: shaft.outline, through: [0, 0, shaft.to - shaft.from] });
       for (const cut of cuts) {
         const t = cut.through, o = cut.outline;
@@ -2563,7 +2688,7 @@ function sharedRun(to: 'frag' | 'ifc') {
       } else if (width) {
         // A slab's `base` is its BOTTOM face, relative to its level; the modelling tool places a floor by its
         // TOP face (height offset from level), and ignores the profile's z.
-        attrs.HeightOffset = num(base * s + width);
+        attrs.HeightOffset = num(base * s + (below ? 0 : width));
         // 🔴 A SLOPED ONE (DACH's gravel, 5°: made flat at its high side, 24-10): its arrow from its lowest corner up
         // the slope and the slope itself; its top then at that corner, the slope's rise lower than at its high side.
         const slope = (body as { slope?: { toward?: number; by?: number } } | null)?.slope;
@@ -2579,7 +2704,7 @@ function sharedRun(to: 'frag' | 'ifc') {
           if (hi - lo > 1e-3) {
             attrs.Slope = num(rise);
             attrs.SlopeArrow = JSON.stringify([tail[0] * s, tail[1] * s, (tail[0] + d[0] * (hi - lo)) * s, (tail[1] + d[1] * (hi - lo)) * s]);
-            attrs.HeightOffset = num(base * s + width - rise * (hi - lo) * s);
+            attrs.HeightOffset = num(base * s + (below ? 0 : width) - rise * (hi - lo) * s);
             // 🔴 ITS TOP AT ITS LOW CORNER FROM ITS SHAPE, where there is one: `base` is its bottom at its low side in
             // some files and at its high side in others (GNI model_54 25-10: «Roof_metal» at 7.6°, 0.40 m low, the
             // rise taken off a base that was already the low one). Its lowest point and its thickness, plumb.
@@ -2800,6 +2925,8 @@ function sharedRun(to: 'frag' | 'ifc') {
           if (onAHole) { if (typeof process !== 'undefined' && process.env?.RECIPE_TRACE) console.error(`[opening] ${o.key}: its wall's outline has its holes`); continue; } } catch { /* read as none */ } }
         add(o.key, { WallOpening: o.box.map((v, i) => num((i % 3 === 2 ? v - shapeDz : v) * s)).join(','), ...(made.get(o.host) ? { HostMade: made.get(o.host)! } : {}) }, { host: o.host });
       }
+      for (const o of wallHolesLater)
+        add(o.key, { WallOpening: o.box.map((v, i) => num((i % 3 === 2 ? v - shapeDz : v) * s)).join(','), ...(made.get(o.host) ? { HostMade: made.get(o.host)! } : {}) }, { host: o.host });
     }
     // The rooms, last: each where its space's floor is, bounded by the walls as the modelling tool bounds a room (21-10: the
     // originals hold 14 and 91 of them, and nothing made one).

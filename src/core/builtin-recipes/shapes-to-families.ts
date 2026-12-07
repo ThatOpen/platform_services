@@ -340,6 +340,16 @@ export function familiesFromShapes(shapes: SourceShapes, written: ReadonlySet<st
         }
       }
     }
+    // 🔴 A HOSTED DOOR OR WINDOW WITH NO OPENING OF ITS OWN IN THE FILE (the cabin's four windows, 07-12: its walls written with
+    // their holes in them, the windows tied to no opening element): its opening is its own extent — as wide and as tall as it
+    // is, through the wall. With none, its family cut nothing, and the south wall stood whole behind them, 4.8 m³ too much.
+    // (Or one whose opening element has no shape to measure.)
+    if (host && /^IFC(DOOR|WINDOW)$/i.test(el.ifcClass) && !attrs.Opening) {
+      const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+      for (const p of pieces) for (let i = 0; i + 2 < p.v.length; i += 3) for (let k = 0; k < 3; k++) { mn[k] = Math.min(mn[k], p.v[i + k]); mx[k] = Math.max(mx[k], p.v[i + k]); }
+      // (Across the wall: through it whatever its thickness, two feet each way.)
+      if (Number.isFinite(mn[0]) && mx[0] - mn[0] > 0.1 && mx[2] - mn[2] > 0.1) attrs.Opening = [mn[0], Math.min(mn[1], -2), mn[2], mx[0], Math.max(mx[1], 2), mx[2]].map((v) => round(v, 1e-5)).join(',');
+    }
     out.push({
       key: `${fileId}:${el.gid}:shape`,
       attrs,
