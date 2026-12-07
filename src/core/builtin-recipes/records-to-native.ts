@@ -1543,6 +1543,8 @@ function sharedRun(to: 'frag' | 'ifc') {
         if (bare.start) for (const y of ups) omit.push({ horizontal: false, at: 0, from: y * s });
         if (bare.end) for (const y of ups) omit.push({ horizontal: false, at: Lg * s, from: y * s });
       }
+      const slopedBars: string[] = [];
+      let outlineFromPieces = false;
       // «panel@<along mm>,<up mm>»: that cell is no glass (a door stands in it).
       const empty = (body.omitted ?? []).flatMap((one) => {
         const m = /^panel@(-?[\d.]+),(-?[\d.]+)$/.exec(one);
@@ -1562,14 +1564,15 @@ function sharedRun(to: 'frag' | 'ifc') {
         }
         // 🔴 AND ITS SLOPED BARS (a gable's raking edges: the cabin's «Glazed gable with black frame», 07-12): the modelling tool's
         // grid draws vertical and horizontal mullions only, and the file's bars up the slopes were not there (2 of 39 members
-        // uncovered). A member neither upright nor level — wider than a bar both along the wall and up it — is made from its shape.
+        // uncovered). A member neither upright nor level — wider than a bar both along the wall and up it — is made from its shape,
+        // when the wall has no outline (below): with one, its sloped edges carry border bars of their own (racbasic's, twins).
         for (const el of shapes.elements.values()) {
           if (el.parent !== record.item.guid || !/^IFCMEMBER$/i.test(el.ifcClass)) continue;
           const pts = shapePoints(shapes, el.gid);
           if (pts.length < 4) continue;
           const al = pts.map((p) => (p[0] - seg.from[0]) * d[0] + (p[1] - seg.from[1]) * d[1]), zs = pts.map((p) => p[2]);
           const spanAlong = Math.max(...al) - Math.min(...al), spanUp = Math.max(...zs) - Math.min(...zs);
-          if (spanAlong > 0.25 && spanUp > 0.25) shapedPanels.add(el.gid);
+          if (spanAlong > 0.25 && spanUp > 0.25) slopedBars.push(el.gid);
         }
       }
       // 🔴 ITS PANELS THAT ARE ANOTHER SHEET (rac_advanced 13-11: «System Panel:Solid», 60 mm, among its 25 mm glass, all made glass and
@@ -1642,7 +1645,6 @@ function sharedRun(to: 'frag' | 'ifc') {
         BaseOffset: num(base * s),
         Height: num(height * s),
         Curtain: JSON.stringify({
-          ...(join ? { join } : {}),
           ...(others.length ? { others } : {}),
           along: along.map((a) => (a + g0) * s),
           up: up.map((u) => (u + b0) * s),
@@ -1693,14 +1695,15 @@ function sharedRun(to: 'frag' | 'ifc') {
       } else if (shapes && record.item.guid) {
         // 🔴 OR ITS FILE'S OWN, WHEN THE RECORD HAS NONE (the cabin's «Glazed gable with black frame», 07-12: made a rectangle 7.5 m
         // high under a ridge at 7.2, its top row of bars and panels in cells the file does not have — 10 pieces unmatched): the
-        // hull of its bars and panels in its plane, their outer edges, when it is clearly not the rectangle they span.
+        // hull of its bars and panels in its plane, their outer edges, when it is clearly not the rectangle they span (under 90 % of it;
+        // rac_advanced's rectangles, a neighbour's corner post 22 cm past their line, came to 94-96 % — and only what stands within its line).
         const nrm = [-d[1], d[0]];
         const pts: [number, number][] = [];
         for (const el of shapes.elements.values()) {
           if (el.parent !== record.item.guid || !/^IFC(MEMBER|PLATE)$/i.test(el.ifcClass)) continue;
           for (const p of shapePoints(shapes, el.gid)) {
             const a = (p[0] - seg.from[0]) * d[0] + (p[1] - seg.from[1]) * d[1], across = (p[0] - seg.from![0]) * nrm[0] + (p[1] - seg.from![1]) * nrm[1];
-            if (a < -0.5 || a > L + 0.5 || Math.abs(across) > 0.5) continue;
+            if (a < -0.1 || a > L + 0.1 || Math.abs(across) > 0.5) continue;
             pts.push([a, p[2] - shapeDz]);
           }
         }
@@ -1713,7 +1716,7 @@ function sharedRun(to: 'frag' | 'ifc') {
           const area = Math.abs(hull.reduce((sum, p, i) => { const q = hull[(i + 1) % hull.length]; return sum + p[0] * q[1] - q[0] * p[1]; }, 0)) / 2;
           const as = hull.map((p) => p[0]), zs = hull.map((p) => p[1]);
           const box = (Math.max(...as) - Math.min(...as)) * (Math.max(...zs) - Math.min(...zs));
-          if (box > 0 && area < 0.97 * box) {
+          if (box > 0 && area < 0.9 * box) {
             // (Its corners only: a bar's mitre leaves crumbs a few cm long. The bars' outer edges, as the grid is laid from them.)
             let corners = hull;
             for (let again = true; again && corners.length > 3; ) {
@@ -1725,11 +1728,17 @@ function sharedRun(to: 'frag' | 'ifc') {
                 if (turn < 0.05 || Math.min(l1, l2) < 0.03) { corners = corners.filter((_, j) => j !== i); again = true; break; }
               }
             }
+            outlineFromPieces = true;
             attrs.Profile = JSON.stringify([corners.flatMap(([a, z]) => [(seg.from![0] + d[0] * a) * s, (seg.from![1] + d[1] * a) * s, z * s])]);
             if (env.RECIPE_TRACE) console.error(`[curtain-outline] ${record.item.guid}: ${corners.length} corners from its pieces, ${((area / box) * 100).toFixed(0)} % of its box`);
           }
         }
       }
+      // (Its sloped bars from their shapes only when it is a rectangle: by an outline its border bars run up the slopes — the cabin's
+      // six, twice over, 07-12. And its crossings set only by an outline from its pieces: a rectangle's came out as the file's already,
+      // the cabin's included, and so did racbasic's by its record's outline, its 43 pieces twins.)
+      if (!attrs.Profile) for (const g of slopedBars) shapedPanels.add(g);
+      else if (join && outlineFromPieces) attrs.Curtain = JSON.stringify({ join, ...JSON.parse(attrs.Curtain) });
       // 🔴 ONE CURTAIN TYPE, ONE MULLION: the type is made by its first wall, its borders with that wall's mullion; a
       // wall of the same name with another is a variant, «name · W x D» (Conference Center 24-10: the first of its
       // «MaxSpacing» walls has no members, mullion 0, so the type came with no border bars for the ten that have them,
