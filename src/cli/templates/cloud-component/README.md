@@ -10,6 +10,12 @@ It runs on the server as a Node.js process, triggered via the platform API.
 - **Build output**: `dist/bundle.js` — an IIFE built by Vite with `@thatopen/services` externalized.
 - **Execution**: The platform (or `thatopen run` locally) wraps the bundle in an execution engine that provides globals and calls `main()`.
 
+## What the runtime allows
+
+- **The file system is read-only.** Don't write files to disk: save your output to the project with `thatOpenServices.createFile` / `updateFile` (see below).
+- **Node built-ins: use `require`, not `import`.** The bundle is an IIFE, so an `import` of `fs`, `path` or `node:*` is bundled as an empty stub. Write `const path = require("path")` instead; the runtime provides it.
+- **Only `@thatopen/services` comes from the runtime.** Everything else you use must be bundled into `dist/bundle.js`.
+
 ## Parameters (`declarations.json`)
 
 Every cloud component declares its runtime parameters in a root-level `declarations.json` file. The CLI includes this file in the zip at publish time, and the platform refuses to publish a component without it. It's a plain JSON array of `{ id, label, type }` entries:
