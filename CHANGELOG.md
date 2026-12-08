@@ -1,5 +1,13 @@
 # thatopen-services
 
+## 0.37.8
+
+### Patch Changes
+
+- 80e281f: `createFile` and `updateFile` (when a name is given) upload a bare `Blob` under the item's name, so the item gets its `fileExtension` instead of an empty one.
+- 8df56da: downloadFile: a large file comes from storage through the platform's redirect (`redirect=storage`), and through the API as before when that does not end well.
+- e602ca6: `thatopen run` and `thatopen local-server`: `executionReporter.error()` exists locally, as documented and as in the cloud. Error lines print as `[error]` and carry `level: "error"` in local-server messages.
+
 ## 0.37.7
 
 ### Patch Changes
