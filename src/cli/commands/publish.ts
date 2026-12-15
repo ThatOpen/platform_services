@@ -9,6 +9,7 @@ import {
 } from '../lib/config';
 import { createBundleZip } from '../lib/zip';
 import { declarationsPath, readDeclarations } from '../lib/declarations';
+import { manifestPath, readManifest } from '../lib/manifest';
 import { EngineServicesClient } from '../../core/client';
 import { cliClient } from '../lib/cli-client';
 import { RequestError } from '../../core/request-error';
@@ -129,11 +130,33 @@ export const publishCommand = new Command('publish')
         declarationsZipPath = declarationsPath(cwd);
       }
 
+      // What this package says it will do, and what it depends on. Optional,
+      // and FOR APPS AS WELL AS COMPONENTS — an app is the thing that runs in
+      // front of somebody's projects, so if either of the two declares
+      // permissions it is that one.
+      //
+      // Absent is a valid answer and the one every package published before
+      // today gives. Malformed is not: it fails here rather than travelling,
+      // because a typo in a permission key publishes quietly and leaves the
+      // platform reading a package that asks for less than its author thought.
+      let manifestZipPath: string | undefined;
+      try {
+        if (readManifest(cwd)) manifestZipPath = manifestPath(cwd);
+      } catch (err) {
+        console.error((err as Error).message);
+        process.exit(1);
+      }
+
       // Create ZIP
       const zipPath = join(cwd, 'dist', 'bundle.zip');
       console.log('Creating bundle ZIP...');
       try {
-        await createBundleZip(bundlePath, zipPath, declarationsZipPath);
+        await createBundleZip(
+          bundlePath,
+          zipPath,
+          declarationsZipPath,
+          manifestZipPath,
+        );
       } catch (err) {
         console.error('Failed to create bundle ZIP:', (err as Error).message);
         process.exit(1);

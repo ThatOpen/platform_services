@@ -61,4 +61,39 @@ describe('createBundleZip', () => {
       '{"params":[]}',
     );
   });
+
+  it('ships manifest.json beside the bundle, byte for byte as written', async () => {
+    const d = dir();
+    const bundlePath = join(d, 'bundle.js');
+    const manifestPath = join(d, 'manifest.json');
+    const zipPath = join(d, 'bundle.zip');
+    writeFileSync(bundlePath, 'export {};');
+    // Odd spacing and key order on purpose: the platform compares one version's
+    // manifest against the previous one, so what the author wrote has to be
+    // what travels. Re-serialising would reorder and reformat for no visible
+    // reason.
+    const asWritten = '{\n  "permissions": [ "files:read" ],\n  "x": 1\n}';
+    writeFileSync(manifestPath, asWritten);
+
+    await createBundleZip(bundlePath, zipPath, undefined, manifestPath);
+
+    const zip = await JSZip.loadAsync(readFileSync(zipPath));
+    expect(await zip.file('manifest.json')!.async('string')).toBe(asWritten);
+  });
+
+  it('🔴 carries neither entry when neither is given', async () => {
+    // The shape of every package published before either file existed. If this
+    // ever starts writing an empty entry, the platform reads «declares
+    // nothing» as «declares an empty list», which are different answers.
+    const d = dir();
+    const bundlePath = join(d, 'bundle.js');
+    const zipPath = join(d, 'bundle.zip');
+    writeFileSync(bundlePath, 'export {};');
+
+    await createBundleZip(bundlePath, zipPath);
+
+    const zip = await JSZip.loadAsync(readFileSync(zipPath));
+    expect(zip.file('manifest.json')).toBeNull();
+    expect(zip.file('declarations.json')).toBeNull();
+  });
 });
