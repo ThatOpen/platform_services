@@ -18,9 +18,30 @@ export const MANIFEST_FILENAME = 'manifest.json';
  * fully goes away, and it would have coupled what a component's parameters are
  * to what a package is allowed to do.
  */
+/**
+ * One permission as the author declares it.
+ *
+ * 🔴 THE LABEL AND THE DETAIL ARE THE AUTHOR'S WORDS, and that is why they are
+ * here rather than only in a table on the platform. The person approving an
+ * installation reads them, and «Write file versions» on its own does not say
+ * whether the package writes one file or rewrites the project — which is the
+ * whole question. «Saves converted Fragments as new versions next to the source
+ * file» is something only the author can write.
+ *
+ * Both are optional. A package that gives a bare key still works: the platform
+ * has a default label per key, which is ours and is translated. An author's
+ * label wins over it, because they know what their package does with the
+ * access and we only know the name of the door.
+ */
+export interface ManifestPermission {
+  key: string;
+  label?: string;
+  detail?: string;
+}
+
 export interface Manifest {
   /**
-   * What the package says it will do, as `resource:action` keys.
+   * What the package says it will do.
    *
    * 🔴 THE KEY IS THE THING COMPARED FOREVER AFTER, not the label. The
    * platform's rule — a new version asking for more access waits for a human
@@ -29,7 +50,7 @@ export interface Manifest {
    * belong to whoever wrote them and get reworded, and comparing prose would
    * stop an update over a comma.
    */
-  permissions: string[];
+  permissions: ManifestPermission[];
   /**
    * Other items this package needs.
    *
@@ -57,6 +78,37 @@ export function manifestPath(cwd: string): string {
  * is invalid that the platform accepts, or worse, the reverse.
  */
 const KEY = /^[a-z][a-z0-9-]*:[a-z][a-z0-9-]*$/;
+
+function readPermissionObject(value: unknown, i: number): ManifestPermission {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(
+      `${MANIFEST_FILENAME}.permissions[${i}] must be a "resource:action" string ` +
+        `or an object with a "key". Got ${JSON.stringify(value)}.`,
+    );
+  }
+  const rec = value as Record<string, unknown>;
+  if (typeof rec.key !== 'string') {
+    throw new Error(
+      `${MANIFEST_FILENAME}.permissions[${i}].key is required and must be a string.`,
+    );
+  }
+
+  const entry: ManifestPermission = { key: rec.key };
+  /* An empty label is worse than no label: the platform falls back to its own
+     default when the field is absent, but a blank string would travel as the
+     author's words and print as a gap on the install dialog. */
+  for (const field of ['label', 'detail'] as const) {
+    const text = rec[field];
+    if (text === undefined) continue;
+    if (typeof text !== 'string' || text.trim() === '') {
+      throw new Error(
+        `${MANIFEST_FILENAME}.permissions[${i}].${field} must be a non-empty string when present.`,
+      );
+    }
+    entry[field] = text;
+  }
+  return entry;
+}
 
 /**
  * Reads `manifest.json` from the project root if it is there.
@@ -87,26 +139,35 @@ export function readManifest(cwd: string): Manifest | undefined {
   }
   const rec = raw as Record<string, unknown>;
 
-  const permissions: string[] = [];
+  const permissions: ManifestPermission[] = [];
   if (rec.permissions !== undefined) {
     if (!Array.isArray(rec.permissions)) {
       throw new Error(`${MANIFEST_FILENAME}.permissions must be an array.`);
     }
     const seen = new Set<string>();
     for (const [i, value] of rec.permissions.entries()) {
-      if (typeof value !== 'string' || !KEY.test(value)) {
+      /* Two accepted shapes, and the short one is not a legacy leftover: a
+         package that has nothing to add beyond the key should not have to
+         write an object to say so. `"files:read"` and
+         `{ "key": "files:read" }` mean exactly the same thing. */
+      const entry: ManifestPermission =
+        typeof value === 'string'
+          ? { key: value }
+          : readPermissionObject(value, i);
+
+      if (!KEY.test(entry.key)) {
         throw new Error(
           `${MANIFEST_FILENAME}.permissions[${i}] must be a "resource:action" ` +
-            `key in lower case, for example "files:read". Got ${JSON.stringify(value)}.`,
+            `key in lower case, for example "files:read". Got ${JSON.stringify(entry.key)}.`,
         );
       }
-      if (seen.has(value)) {
+      if (seen.has(entry.key)) {
         throw new Error(
-          `${MANIFEST_FILENAME}.permissions has duplicate key "${value}".`,
+          `${MANIFEST_FILENAME}.permissions has duplicate key "${entry.key}".`,
         );
       }
-      seen.add(value);
-      permissions.push(value);
+      seen.add(entry.key);
+      permissions.push(entry);
     }
   }
 
