@@ -1570,7 +1570,7 @@ function sharedRun(to: 'frag' | 'ifc') {
           if (el.parent !== record.item.guid || !/^IFCMEMBER$/i.test(el.ifcClass)) continue;
           const pts = shapePoints(shapes, el.gid);
           if (pts.length < 4) continue;
-          const al = pts.map((p) => (p[0] - seg.from[0]) * d[0] + (p[1] - seg.from[1]) * d[1]), zs = pts.map((p) => p[2]);
+          const al = pts.map((p) => (p[0] - seg.from![0]) * d[0] + (p[1] - seg.from![1]) * d[1]), zs = pts.map((p) => p[2]);
           const spanAlong = Math.max(...al) - Math.min(...al), spanUp = Math.max(...zs) - Math.min(...zs);
           if (spanAlong > 0.25 && spanUp > 0.25) slopedBars.push(el.gid);
         }
