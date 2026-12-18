@@ -7,7 +7,7 @@ Please **don't open a public issue** for a security problem in `@thatopen/servic
 Report it privately instead:
 
 - **GitHub:** use **"Report a vulnerability"** on this repository's [Security tab](https://github.com/ThatOpen/platform_services/security/advisories/new).
-- **Email:** support@thatopen.com, with `SECURITY` in the subject.
+- **Email:** security@thatopen.com, with `SECURITY` in the subject.
 
 Please include what you found, how to reproduce it, and what an attacker could do with it. If you have a fix in mind, tell us; we're happy to credit you.
 
