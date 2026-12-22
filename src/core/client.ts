@@ -900,6 +900,20 @@ export class EngineServicesClient {
   }
 
   /**
+   * Deletes an ARCHIVED file for good, with all its versions and the files
+   * made from it: it cannot be recovered, and the storage it took is freed at
+   * once (archived files count towards the quota until they are purged).
+   * Refused (400) for a file that is not archived.
+   * @param fileId - The file's unique identifier.
+   */
+  async deleteFilePermanently(fileId: string) {
+    return await this.#requestApi<{ success: boolean }>(
+      'DELETE',
+      `${ITEM_PATH}/${fileId}/permanent`,
+    );
+  }
+
+  /**
    * Downloads a file's content. Returns the raw fetch Response.
    * @param fileId - The file's unique identifier.
    * @param params - Optional version selection parameters.
@@ -1124,6 +1138,20 @@ export class EngineServicesClient {
     return await this.#requestApi<ItemFolder>(
       'PUT',
       `${FOLDER_PATH}/${folderId}/recover`,
+    );
+  }
+
+  /**
+   * Deletes an ARCHIVED folder for good, with everything in it: it cannot be
+   * recovered, and the storage it took is freed at once (archived files count
+   * towards the quota until they are purged). Refused (400) for a folder that
+   * is not archived.
+   * @param folderId - The folder's unique identifier.
+   */
+  async deleteFolderPermanently(folderId: string) {
+    return await this.#requestApi<{ success: boolean }>(
+      'DELETE',
+      `${FOLDER_PATH}/${folderId}/permanent`,
     );
   }
 
