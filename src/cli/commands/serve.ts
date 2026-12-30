@@ -4,17 +4,19 @@ import { join } from 'node:path';
 import { createServer, IncomingMessage, ServerResponse } from 'node:http';
 import { readLocalConfig } from '../lib/config';
 import { BETA_ALIASES } from '../lib/beta';
+import { HOST_OPTION, listenOn } from '../lib/local-host';
 
 export const serveCommand = new Command('serve')
   .description(
     'Build in watch mode and serve the IIFE bundle for local development',
   )
   .option('--port <port>', 'Port for the bundle server', '4000')
+  .option(...HOST_OPTION)
   .option(
     '--no-reload',
     'Rebuild on save but do not reload the open app; reload it yourself when you want the new bundle',
   )
-  .action(async (opts: { port: string; reload: boolean }) => {
+  .action(async (opts: { port: string; host: string; reload: boolean }) => {
     const cwd = process.cwd();
     const pkgPath = join(cwd, 'package.json');
 
@@ -329,7 +331,7 @@ export const serveCommand = new Command('serve')
       res.end('Not found');
     });
 
-    server.listen(port, () => {
+    listenOn(server, port, opts.host, () => {
       console.log(`Bundle server running at http://localhost:${port}${isBeta ? ' (beta mode)' : ''}`);
       console.log('');
       console.log(

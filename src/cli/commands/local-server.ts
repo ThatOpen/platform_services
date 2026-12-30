@@ -5,6 +5,7 @@ import { Server as SocketIOServer } from 'socket.io';
 import { requireResolvedConfig, readLocalConfig } from '../lib/config';
 import { ExecutionManager, toExecutionEntity } from '../lib/execution-manager';
 import { BETA_ALIASES } from '../lib/beta';
+import { HOST_OPTION, listenOn } from '../lib/local-host';
 
 // ─── JSON Body Parser ─────────────────────────────────────────────
 
@@ -50,8 +51,9 @@ export const localServerCommand = new Command('local-server')
     'Start a local execution server that mimics the cloud API for testing cloud components',
   )
   .option('--port <port>', 'Port for the local server', '4001')
+  .option(...HOST_OPTION)
   .option('--skip-build', 'Skip the initial build step')
-  .action(async (opts: { port: string; skipBuild?: boolean }) => {
+  .action(async (opts: { port: string; host: string; skipBuild?: boolean }) => {
     const cwd = process.cwd();
     const config = requireResolvedConfig(cwd);
     const isBeta = readLocalConfig(cwd)?.beta === true;
@@ -261,7 +263,7 @@ export const localServerCommand = new Command('local-server')
 
     // ─── Start listening ────────────────────────────────────
 
-    server.listen(port, () => {
+    listenOn(server, port, opts.host, () => {
       console.log('');
       console.log(`[local-server] Running at http://localhost:${port}${isBeta ? ' (beta mode)' : ''}`);
       console.log('');
