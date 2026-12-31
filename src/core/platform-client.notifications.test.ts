@@ -10,7 +10,13 @@ import {
 import { PlatformClient } from './platform-client';
 
 const API = 'https://api.example.com';
-const JWT = 'test-jwt';
+// A new one for each test: clients of the same token share what was just read.
+let JWT = '';
+let tests = 0;
+beforeEach(() => {
+  tests += 1;
+  JWT = `test-jwt-${tests}`;
+});
 
 function okResponse(data: unknown): Response {
   return {

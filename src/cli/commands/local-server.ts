@@ -5,6 +5,8 @@ import { Server as SocketIOServer } from 'socket.io';
 import { requireResolvedConfig, readLocalConfig } from '../lib/config';
 import { ExecutionManager, toExecutionEntity } from '../lib/execution-manager';
 import { BETA_ALIASES } from '../lib/beta';
+import { ALLOW_ORIGIN_OPTION, checkCaller, REFUSED_CALLER } from '../lib/local-caller';
+import { HOST_OPTION, listenOn } from '../lib/local-host';
 
 // ─── JSON Body Parser ─────────────────────────────────────────────
 
@@ -32,14 +34,8 @@ function parseUrl(url: string) {
   return { pathname: pathname || '/' };
 }
 
-const CORS_HEADERS: Record<string, string> = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': '*',
-};
-
 function sendJson(res: ServerResponse, status: number, data: unknown) {
-  res.writeHead(status, { ...CORS_HEADERS, 'Content-Type': 'application/json' });
+  res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(data));
 }
 
@@ -50,8 +46,10 @@ export const localServerCommand = new Command('local-server')
     'Start a local execution server that mimics the cloud API for testing cloud components',
   )
   .option('--port <port>', 'Port for the local server', '4001')
+  .option(...HOST_OPTION)
+  .option(...ALLOW_ORIGIN_OPTION)
   .option('--skip-build', 'Skip the initial build step')
-  .action(async (opts: { port: string; skipBuild?: boolean }) => {
+  .action(async (opts: { port: string; host: string; allowOrigin?: string[]; skipBuild?: boolean }) => {
     const cwd = process.cwd();
     const config = requireResolvedConfig(cwd);
     const isBeta = readLocalConfig(cwd)?.beta === true;
@@ -149,8 +147,15 @@ export const localServerCommand = new Command('local-server')
     // ─── HTTP Server ────────────────────────────────────────
 
     const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      const { allowed, cors } = checkCaller(req, { apiUrl: config.apiUrl, host: opts.host, allowOrigin: opts.allowOrigin });
+      for (const [name, value] of Object.entries(cors)) res.setHeader(name, value);
+      if (!allowed) {
+        sendJson(res, 403, { error: REFUSED_CALLER });
+        return;
+      }
+
       if (req.method === 'OPTIONS') {
-        res.writeHead(204, CORS_HEADERS);
+        res.writeHead(204);
         res.end();
         return;
       }
@@ -236,7 +241,10 @@ export const localServerCommand = new Command('local-server')
     // ─── Socket.IO server ───────────────────────────────────
 
     const io = new SocketIOServer(server, {
-      cors: { origin: '*', methods: ['GET', 'POST'] },
+      // Whoever gets past `allowRequest` is told it may read the answer.
+      cors: { origin: true, methods: ['GET', 'POST'] },
+      allowRequest: (req, answer) =>
+        answer(null, checkCaller(req, { apiUrl: config.apiUrl, host: opts.host, allowOrigin: opts.allowOrigin }).allowed),
     });
 
     io.on('connection', (socket) => {
@@ -261,7 +269,7 @@ export const localServerCommand = new Command('local-server')
 
     // ─── Start listening ────────────────────────────────────
 
-    server.listen(port, () => {
+    listenOn(server, port, opts.host, () => {
       console.log('');
       console.log(`[local-server] Running at http://localhost:${port}${isBeta ? ' (beta mode)' : ''}`);
       console.log('');

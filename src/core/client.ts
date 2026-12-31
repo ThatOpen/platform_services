@@ -91,7 +91,11 @@ const LISTING_SHARED_MS = 15_000;
 const isAsking = (path: string) => /^\/?project\/permissions\/check/.test(path);
 const isListing = (path: string) =>
   /^\/?(item\/folder\/?$|item\/?$|item\/folder\/[^/]+\/items\/?$|project\/[^/]+\/data\/?$)/.test(path);
-/** The reads on their way or just answered, by their URL: shared by every client of the page (one user, one platform). */
+/**
+ * The reads on their way or just answered, by who asks and their URL: shared by every client of the same token. The
+ * token is part of it because a server holds clients of several people at once, and one must never be given what
+ * another was answered.
+ */
 const sharedReads = new Map<string, { at: number; pending: boolean; answer: Promise<unknown> }>();
 const RETRY_JITTER_RATIO = 0.25;
 
@@ -579,13 +583,14 @@ export class EngineServicesClient {
     // start: the project's files listed 14 times, its folders 12, its data 6, past the platform's 100 a minute. Any
     // write forgets them all, so nothing read after a write is from before it.
     if (method === 'GET' && requestData?.responseType !== 'blob' && !requestData?.retryAttempt) {
-      const key = `${this.#buildUrl(path)}?${new URLSearchParams(this.#cleanData(requestData?.query) as Record<string, string>).toString()}`;
+      const token = await this.resolveAccessToken();
+      const key = `${token} ${this.#buildUrl(path)}?${new URLSearchParams(this.#cleanData(requestData?.query) as Record<string, string>).toString()}`;
       const now = Date.now();
       const kept = sharedReads.get(key);
       if (kept && (kept.pending || now - kept.at < (isListing(path) ? LISTING_SHARED_MS : READ_SHARED_MS))) {
         return kept.answer.then((data) => (data === undefined ? data : structuredClone(data))) as Promise<T>;
       }
-      const entry = { at: now, pending: true, answer: this.#requestApiOnce<T>(method, path, requestData) as Promise<unknown> };
+      const entry = { at: now, pending: true, answer: this.#requestApiOnce<T>(method, path, requestData, token) as Promise<unknown> };
       sharedReads.set(key, entry);
       entry.answer.then(
         () => {
@@ -618,13 +623,14 @@ export class EngineServicesClient {
       responseType?: 'json' | 'blob';
       retryAttempt?: number;
     },
+    knownToken?: string,
   ): Promise<T> {
     const { body, query, contentType, retries, responseType, retryAttempt } =
       requestData || {};
     const url = this.#buildUrl(path);
 
     const cleanQuery = this.#cleanData(query);
-    const token = await this.resolveAccessToken();
+    const token = knownToken ?? (await this.resolveAccessToken());
 
     const params = {
       ...cleanQuery,
