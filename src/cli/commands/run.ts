@@ -88,7 +88,8 @@ export const runCommand = new Command('run')
       );
 
       const tmpFile = join(tmpdir(), `thatopen-run-${executionId}.js`);
-      writeFileSync(tmpFile, engineScript);
+      // It carries the developer's token, in a folder every user of the computer shares.
+      writeFileSync(tmpFile, engineScript, { mode: 0o600 });
 
       console.log('Running cloud component...\n');
 

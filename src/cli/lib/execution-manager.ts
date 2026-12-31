@@ -124,7 +124,8 @@ export class ExecutionManager {
     );
 
     const tmpFile = join(tmpdir(), `thatopen-local-${executionId}.js`);
-    writeFileSync(tmpFile, engineScript);
+    // It carries the developer's token, in a folder every user of the computer shares.
+    writeFileSync(tmpFile, engineScript, { mode: 0o600 });
 
     const state: ExecutionState = {
       _id: executionId,

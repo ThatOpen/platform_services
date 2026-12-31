@@ -21,6 +21,8 @@ thatopen local-server [flags]
 
 **Flags:**
 
+- `--host <address>` — Address to listen on. Default: `127.0.0.1`, this computer only. Anything else lets others on your network use the server, which has no sign-in.
+- `--allow-origin <origins...>` — Other pages that may use the server, such as `https://app.example.com`. By default only the platform and pages of this computer can.
 - `--port <port>` — Port to run the server on. Default: `4001`.
 - `--skip-build` — Skip the initial build and use the existing `dist/bundle.js`.
 

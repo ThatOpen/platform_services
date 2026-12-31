@@ -2,8 +2,9 @@ import { Command } from 'commander';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer, IncomingMessage, ServerResponse } from 'node:http';
-import { readLocalConfig } from '../lib/config';
+import { readLocalConfig, resolveConfig } from '../lib/config';
 import { BETA_ALIASES } from '../lib/beta';
+import { ALLOW_ORIGIN_OPTION, checkCaller, REFUSED_CALLER } from '../lib/local-caller';
 import { HOST_OPTION, listenOn } from '../lib/local-host';
 
 export const serveCommand = new Command('serve')
@@ -12,11 +13,12 @@ export const serveCommand = new Command('serve')
   )
   .option('--port <port>', 'Port for the bundle server', '4000')
   .option(...HOST_OPTION)
+  .option(...ALLOW_ORIGIN_OPTION)
   .option(
     '--no-reload',
     'Rebuild on save but do not reload the open app; reload it yourself when you want the new bundle',
   )
-  .action(async (opts: { port: string; host: string; reload: boolean }) => {
+  .action(async (opts: { port: string; host: string; allowOrigin?: string[]; reload: boolean }) => {
     const cwd = process.cwd();
     const pkgPath = join(cwd, 'package.json');
 
@@ -28,6 +30,7 @@ export const serveCommand = new Command('serve')
     }
 
     const isBeta = readLocalConfig(cwd)?.beta === true;
+    const apiUrl = resolveConfig(cwd)?.apiUrl;
 
     // Resolve the project's vite config to determine the IIFE global name
     const globalName = detectGlobalName(cwd);
@@ -273,10 +276,13 @@ export const serveCommand = new Command('serve')
 
     // HTTP server to serve the bundle
     const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', '*');
-      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      const { allowed, cors } = checkCaller(req, { apiUrl, host: opts.host, allowOrigin: opts.allowOrigin });
+      for (const [name, value] of Object.entries(cors)) res.setHeader(name, value);
+      if (!allowed) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end(REFUSED_CALLER);
+        return;
+      }
 
       if (req.method === 'OPTIONS') {
         res.writeHead(204);

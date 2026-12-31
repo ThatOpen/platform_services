@@ -10,7 +10,13 @@ import {
 import { EngineServicesClient } from './client';
 
 const API = 'https://api.example.com';
-const TOKEN = 'test-token';
+// A new one for each test: clients of the same token share what was just read.
+let TOKEN = '';
+let tests = 0;
+beforeEach(() => {
+  tests += 1;
+  TOKEN = `test-token-${tests}`;
+});
 
 function okResponse(data: unknown): Response {
   return {
@@ -71,6 +77,35 @@ describe('EngineServicesClient — HTTP contract', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  describe('answers shared between clients', () => {
+    const answerWithTheToken = () =>
+      fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+        const bearer = (init.headers as Record<string, string>).Authorization;
+        const token = bearer ?? new URL(url).searchParams.get('accessToken');
+        return okResponse([{ _id: `of ${token}` }]);
+      });
+
+    it.each([false, true])('never gives one person what another was answered (bearer: %s)', async (useBearer) => {
+      answerWithTheToken();
+      const of = async (token: string) =>
+        (await new EngineServicesClient(token, API, { useBearer }).listFiles())[0]._id;
+      const [ana, ben] = await Promise.all([of('ana'), of('ben')]);
+      expect(ana).toContain('ana');
+      expect(ben).toContain('ben');
+      expect(await of('eve')).toContain('eve');
+    });
+
+    it('still asks once for the clients of the same token', async () => {
+      answerWithTheToken();
+      const token = 'the same person';
+      await Promise.all([
+        new EngineServicesClient(token, API).listFiles(),
+        new EngineServicesClient(token, API).listFiles(),
+      ]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('auth mode', () => {

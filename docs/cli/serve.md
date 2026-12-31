@@ -15,6 +15,8 @@ thatopen serve [flags]
 
 **Flags:**
 
+- `--host <address>` — Address to listen on. Default: `127.0.0.1`, this computer only. Anything else lets others on your network use the server, which has no sign-in.
+- `--allow-origin <origins...>` — Other pages that may use the server, such as `https://app.example.com`. By default only the platform and pages of this computer can.
 - `--port <port>` — Port to serve the bundle on. Default: `4000`.
 
 **Endpoints served:**
