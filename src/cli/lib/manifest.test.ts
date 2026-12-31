@@ -34,7 +34,7 @@ describe('readManifest', () => {
       }),
     );
     expect(readManifest(d)).toEqual({
-      permissions: ['files:read', 'files:write'],
+      permissions: [{ key: 'files:read' }, { key: 'files:write' }],
       dependencies: [{ id: 'abc' }],
     });
   });
@@ -42,9 +42,63 @@ describe('readManifest', () => {
   it('treats either section as optional', () => {
     const d = withManifest(JSON.stringify({ permissions: ['files:read'] }));
     expect(readManifest(d)).toEqual({
-      permissions: ['files:read'],
+      permissions: [{ key: 'files:read' }],
       dependencies: [],
     });
+  });
+
+  it("keeps the author's own label and detail, which is the point of allowing an object", () => {
+    // These are the two fields the install dialog prints. Only the author can
+    // write the detail: «Write file versions» does not say whether it writes
+    // one file or rewrites the project.
+    const d = withManifest(
+      JSON.stringify({
+        permissions: [
+          {
+            key: 'files:write',
+            label: 'Write file versions',
+            detail: 'Saves converted Fragments next to the source file.',
+          },
+        ],
+      }),
+    );
+    expect(readManifest(d)?.permissions).toEqual([
+      {
+        key: 'files:write',
+        label: 'Write file versions',
+        detail: 'Saves converted Fragments next to the source file.',
+      },
+    ]);
+  });
+
+  it('accepts a bare key and an object with only a key as the same thing', () => {
+    const asString = withManifest(
+      JSON.stringify({ permissions: ['files:read'] }),
+    );
+    const asObject = withManifest(
+      JSON.stringify({ permissions: [{ key: 'files:read' }] }),
+    );
+    expect(readManifest(asString)).toEqual(readManifest(asObject));
+  });
+
+  it('🔴 refuses a blank label, which would print as a gap instead of falling back', () => {
+    // Absent means «use the platform's default». Empty would travel as the
+    // author's words and leave the dialog with nothing where the label goes.
+    for (const field of ['label', 'detail']) {
+      const d = withManifest(
+        JSON.stringify({ permissions: [{ key: 'files:read', [field]: '   ' }] }),
+      );
+      expect(() => readManifest(d), `should refuse a blank ${field}`).toThrow(
+        new RegExp(`${field} must be a non-empty string`),
+      );
+    }
+  });
+
+  it('refuses a label or detail that is not text', () => {
+    const d = withManifest(
+      JSON.stringify({ permissions: [{ key: 'files:read', label: 7 }] }),
+    );
+    expect(() => readManifest(d)).toThrow(/label must be a non-empty string/);
   });
 
   it('🔴 refuses a key that is not resource:action, which is the typo that would travel', () => {
@@ -70,7 +124,30 @@ describe('readManifest', () => {
     expect(() => readManifest(d)).toThrow(/duplicate/);
   });
 
-  it('refuses a permission that is not a string', () => {
+  /* This test used to pass `[{ key: 'x' }]` and assert «not a string». Objects
+     are legal now, so that case would still have thrown — on the key regex,
+     for a different reason than the name claimed. Split into the two things
+     actually worth refusing. */
+  it('refuses a permission that is neither a string nor an object', () => {
+    for (const bad of [7, null, true, ['files:read']]) {
+      const d = withManifest(JSON.stringify({ permissions: [bad] }));
+      expect(() => readManifest(d), `should refuse ${JSON.stringify(bad)}`)
+        .toThrow(/string or an object with a "key"/);
+    }
+  });
+
+  it('refuses an object with no key, or a key that is not text', () => {
+    expect(() =>
+      readManifest(withManifest(JSON.stringify({ permissions: [{}] }))),
+    ).toThrow(/key is required/);
+    expect(() =>
+      readManifest(
+        withManifest(JSON.stringify({ permissions: [{ key: 7 }] })),
+      ),
+    ).toThrow(/key is required/);
+  });
+
+  it('refuses an object whose key is not resource:action', () => {
     const d = withManifest(JSON.stringify({ permissions: [{ key: 'x' }] }));
     expect(() => readManifest(d)).toThrow(/resource:action/);
   });
